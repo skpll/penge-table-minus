@@ -1,0 +1,1327 @@
+/**
+ * Penge Table Minus — Penge Table Plus 的极简版本。
+ *
+ * 只做四件事：
+ *   1. 长按单元格的水平线 / 竖直线拖动，改行高 / 列宽，数据仍写进笔记属性的 penge-table；
+ *   2. 表格比可视区宽时出现横向滚动条，鼠标左右倾斜滚轮即可横向滚动；
+ *   3. 单元格内的有序列表 / 无序列表按真实列表排版，含条目间距；
+ *   4. 标题行默认居中，并沿用笔记里已记录的表头对齐。
+ *
+ * 没有命令、没有设置页、没有菜单、没有合并单元格、没有代码块 / 图片渲染、
+ * 没有置顶、没有排序、没有诊断。类名统一 ptm- 前缀，与主插件互不干扰。
+ *
+ * ★ 数据兼容：元数据格式与主插件完全一致（同一段位顺序、同一张表键算法），
+ *   所以两个插件可以读同一份 penge-table；本插件写回时会原样保留合并 / 排序段，
+ *   不会破坏主插件记录的数据。
+ */
+
+const { Plugin, MarkdownView } = require('obsidian');
+
+/* ============================ 常量 ============================ */
+
+const FM_KEY = 'penge-table';
+const META_FORMAT_VERSION = 1;
+
+/** 长按多久才进入拖动（毫秒）。无设置页，固定值。 */
+const HOLD_DELAY = 500;
+/** 蓄力期间允许的手抖幅度（px），超过就当作误触取消。 */
+const HOLD_TOL = 6;
+/** 列宽下限（px）。再窄就没法拖回来了。 */
+const MIN_COL_W = 16;
+/** 行高下限（px）。 */
+const MIN_ROW_H = 18;
+/** 写盘节流（毫秒）：拖动过程中不每像素改文件。 */
+const SAVE_DELAY = 500;
+/** 单元格内列表条目间距（px）。对应 CSS 的 --ptm-list-gap 默认值。 */
+const LIST_GAP = 5;
+
+const TABLE_CLASS = 'ptm-table';
+const DONE_CLASS = 'ptm-done';
+const FIXED_CLASS = 'ptm-fixed';
+const NSCROLL_CLASS = 'ptm-nscroll';
+const OWN_SCROLL_CLASS = 'ptm-scroll';
+const COL_RZ = 'ptm-col-resizer';
+const ROW_RZ = 'ptm-row-resizer';
+const COL_GUIDE = 'ptm-col-guide';
+const ROW_GUIDE = 'ptm-row-guide';
+
+/* ============================ 小工具 ============================ */
+
+/** 数字 → 36 进制（与主插件一致，保证同一份元数据可互读）。 */
+function b36(n) {
+  const v = Math.round(Number(n) || 0);
+  if (!v) return '';
+  return (v < 0 ? '-' : '') + Math.abs(v).toString(36);
+}
+
+function un36(s, def) {
+  if (s === undefined || s === null || s === '') return def;
+  const n = parseInt(s, 36);
+  return isNaN(n) ? def : n;
+}
+
+/** 表指纹（有符号 int32）→ 紧凑键。解码必须按有符号读回，否则跨会话键会变。 */
+function hashToKey(h) { return (h >>> 0).toString(36); }
+
+/** 字符串 → 有符号 int32（与主插件 tableKey 用同一算法）。 */
+function hashCode(s) {
+  let h = 0;
+  const str = String(s || '');
+  for (let i = 0; i < str.length; i++) {
+    h = (h << 5) - h + str.charCodeAt(i);
+    h |= 0;
+  }
+  return h;
+}
+
+/** YAML 标量：只在必要时加单引号，与主插件写法一致。 */
+function yamlScalar(v) {
+  const s = String(v == null ? '' : v);
+  if (/^[A-Za-z0-9._:;,+=@~\/-]+$/.test(s) && !/^[-?]/.test(s) && s.indexOf(': ') < 0) return s;
+  return "'" + s.replace(/'/g, "''") + "'";
+}
+
+/** 只裁掉尾部 null，中间的空位必须保留，否则后面的列宽会整体左移。 */
+function trimNulls(arr) {
+  let n = arr.length;
+  while (n && arr[n - 1] === null) n--;
+  return arr.slice(0, n);
+}
+
+/* ============================ 元数据编解码 ============================ */
+
+/**
+ * 段位与主插件完全相同：
+ *   0 列宽  1 行高  2 表头高  3 标志位  4 合并  5 排序快照  6 表头对齐  末尾 :v1
+ * 本插件只用 0/1/2/6，但 4/5 必须原样带回，否则会把主插件的数据抹掉。
+ */
+function decodeMeta(raw) {
+  const p = String(raw || '').split(':');
+  const numList = (s) => trimNulls(String(s || '').split(',').map((x) => (x === '' ? null : un36(x, null))));
+  return {
+    cw: numList(p[0]),
+    rh: numList(p[1]),
+    hh: un36(p[2], 0),
+    hidden: String(p[3] || '').indexOf('h') >= 0,
+    // 合并与排序本插件不解释，但保留原文以便原样写回
+    mergesRaw: String(p[4] || ''),
+    snapRaw: String(p[5] || ''),
+    ha: /^[lcr]$/.test(String(p[6] || '')) ? p[6] : undefined,
+  };
+}
+
+function encodeMeta(m) {
+  const cw = (m.cw || []).map(b36).join(',');
+  const rh = (m.rh || []).map(b36).join(',');
+  const hh = b36(m.hh);
+  const flags = m.hidden ? 'h' : '';
+  const ha = (m.ha === 'l' || m.ha === 'c' || m.ha === 'r') ? m.ha : '';
+  const parts = [cw, rh, hh, flags, m.mergesRaw || '', m.snapRaw || '', ha];
+  while (parts.length && !parts[parts.length - 1]) parts.pop();
+  if (!parts.length) return '';
+  return parts.join(':') + ':v' + META_FORMAT_VERSION;
+}
+
+/** 整条属性值 → { key: meta }。多表之间用 ; 连接。 */
+function parseMetaProp(raw) {
+  const out = {};
+  String(raw || '').split(';').forEach((seg) => {
+    if (!seg) return;
+    const i = seg.indexOf(':');
+    if (i <= 0) return;
+    const key = seg.slice(0, i);
+    const body = seg.slice(i + 1);
+    if (key && body) out[key] = decodeMeta(body);
+  });
+  return out;
+}
+
+function buildMetaProp(map) {
+  const segs = [];
+  Object.keys(map || {}).forEach((k) => {
+    const enc = encodeMeta(map[k]);
+    if (enc) segs.push(k + ':' + enc);
+  });
+  return segs.join(';');
+}
+
+/* ============================ 正文 frontmatter 读写 ============================ */
+
+/**
+ * 只动 `penge-table` 这一行的纯文本操作。
+ * 不用 processFrontMatter：笔记本来没有属性区时它可能静默失败，
+ * 插件这侧收不到任何错误，重开笔记样式全丢。
+ */
+function splitFrontMatter(text) {
+  const src = String(text == null ? '' : text);
+  const nl = src.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+  const bom = src.charCodeAt(0) === 0xFEFF ? '\uFEFF' : '';
+  const body = bom ? src.slice(1) : src;
+  const lines = body.split(/\r?\n/);
+  const isFence = (s) => /^(---|\.\.\.)[ \t]*$/.test(String(s == null ? '' : s));
+  const out = { src, nl, bom, lines, exists: false, close: -1, head: [] };
+  if (!isFence(lines[0])) return out;
+  for (let i = 1; i < lines.length; i++) {
+    if (isFence(lines[i])) {
+      out.exists = true;
+      out.close = i;
+      out.head = lines.slice(1, i);
+      return out;
+    }
+  }
+  return out;
+}
+
+function metaPropFromText(text) {
+  const fm = splitFrontMatter(text);
+  if (!fm.exists) return '';
+  for (const line of fm.head) {
+    const m = /^penge-table[ \t]*:[ \t]*(.*)$/.exec(line);
+    if (m) {
+      let v = m[1];
+      if (v.length > 1 && v[0] === "'" && v[v.length - 1] === "'") v = v.slice(1, -1).replace(/''/g, "'");
+      return v;
+    }
+  }
+  return '';
+}
+
+/** 返回新正文；不需要改动返回 null。value 为空串 = 删除该属性。 */
+function applyMetaProp(text, value) {
+  const fm = splitFrontMatter(text);
+  const line = value ? (FM_KEY + ': ' + yamlScalar(value)) : '';
+  const KEY_RE = /^penge-table[ \t]*:/;
+
+  if (!fm.exists) {
+    if (!line) return null;
+    const next = fm.bom + ['---', line, '---', ''].join(fm.nl) + fm.lines.join(fm.nl);
+    return next === fm.src ? null : next;
+  }
+
+  const head = fm.head.slice();
+  const rest = fm.lines.slice(fm.close + 1);
+  const idx = head.findIndex((ln) => KEY_RE.test(ln));
+  if (idx >= 0) {
+    if (!line) head.splice(idx, 1);
+    else head[idx] = line;
+  } else if (line) {
+    head.push(line);
+  } else {
+    return null;
+  }
+
+  const next = head.length
+    ? fm.bom + ['---'].concat(head, ['---'], rest).join(fm.nl)
+    : fm.bom + rest.join(fm.nl);
+  return next === fm.src ? null : next;
+}
+
+/** 单区间最小差异：把改动压成一次 replaceRange，不打乱光标与撤销栈。 */
+function textDiff(a, b) {
+  const x = String(a == null ? '' : a);
+  const y = String(b == null ? '' : b);
+  if (x === y) return null;
+  const n = Math.min(x.length, y.length);
+  let i = 0;
+  while (i < n && x.charCodeAt(i) === y.charCodeAt(i)) i++;
+  let j = 0;
+  while (j < n - i && x.charCodeAt(x.length - 1 - j) === y.charCodeAt(y.length - 1 - j)) j++;
+  return { from: i, to: x.length - j, insert: y.slice(i, y.length - j) };
+}
+
+/**
+ * 找直接子元素里第一个带指定 class 的节点。
+ * 不用 `:scope > .x`：旧版移动端 WebView 不支持 :scope，会静默返回 null，
+ * 结果就是手柄重复叠加 / 单元格内容定位失败。
+ */
+function directChildByClass(parent, cls) {
+  if (!parent || !parent.children) return null;
+  const list = parent.children;
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    if (n && n.classList && n.classList.contains(cls)) return n;
+  }
+  return null;
+}
+
+/* ============================ 插件主体 ============================ */
+
+class PengeTableMinus extends Plugin {
+  async onload() {
+    this._metaCache = new Map();
+    this._lastWritten = null;
+    this._savePath = '';
+    this._saveTimer = null;
+    this._timers = new Set();
+    this._docs = [];
+    this._observer = null;
+
+    // 阅读模式 / Live Preview 都走这一个后处理器
+    this.registerMarkdownPostProcessor((el) => {
+      el.querySelectorAll('table:not(.' + DONE_CLASS + ')').forEach((t) => {
+        try { this.enhance(t); } catch (e) { this.warn('增强表格失败', e); }
+      });
+    });
+
+    this.app.workspace.onLayoutReady(() => {
+      try {
+        this.documents().forEach((d) => this.enhanceAllIn(d));
+        this.bindExtraDocs();
+        this.observe();
+        this.bindResize();
+      } catch (e) { this.warn('初始化失败', e); }
+    });
+
+    // 笔记内容变化 → 丢掉该文件的元数据缓存（可能被手改 / 同步）
+    this.registerEvent(this.app.metadataCache.on('changed', (file) => {
+      try { if (file && file.path) this._metaCache.delete(file.path); } catch (e) { /* 忽略 */ }
+    }));
+    this.registerEvent(this.app.vault.on('delete', (file) => {
+      try { if (file && file.path) this._metaCache.delete(file.path); } catch (e) { /* 忽略 */ }
+    }));
+    // 新开 pop-out 时补挂
+    this.registerEvent(this.app.workspace.on('layout-change', () => {
+      try { this.bindExtraDocs(); } catch (e) { /* 忽略 */ }
+    }));
+  }
+
+  onunload() {
+    this.flushSave();
+    this._timers.forEach((t) => clearTimeout(t));
+    this._timers.clear();
+    try {
+      if (this._onResize && typeof window !== 'undefined') window.removeEventListener('resize', this._onResize);
+    } catch (e) { /* 忽略 */ }
+    if (this._observer) {
+      try { this._observer.disconnect(); } catch (e) { /* 忽略 */ }
+      this._observer = null;
+    }
+    this.documents().forEach((d) => {
+      try {
+        d.querySelectorAll('.' + OWN_SCROLL_CLASS).forEach((w) => {
+          if (w.parentNode) w.parentNode.insertBefore(w.firstChild, w);
+          w.remove();
+        });
+      } catch (e) { /* 忽略 */ }
+      try {
+        d.querySelectorAll('.' + TABLE_CLASS).forEach((t) => this.cleanTable(t));
+      } catch (e) { /* 忽略 */ }
+    });
+  }
+
+  warn(msg, err) {
+    try { console.warn('[PengeTableMinus] ' + msg, err || ''); } catch (e) { /* 忽略 */ }
+  }
+
+  /* ---------- 文档范围（主窗口 + pop-out） ---------- */
+
+  documents() {
+    const list = [];
+    const push = (d) => { if (d && d.querySelectorAll && list.indexOf(d) < 0) list.push(d); };
+    push(typeof document !== 'undefined' ? document : null);
+    try {
+      const ws = this.app.workspace;
+      if (ws && typeof ws.iterateAllLeaves === 'function') {
+        ws.iterateAllLeaves((leaf) => {
+          const el = leaf && leaf.view && leaf.view.containerEl;
+          if (el && el.ownerDocument) push(el.ownerDocument);
+        });
+      }
+    } catch (e) { /* 忽略 */ }
+    this._docs = list;
+    return list;
+  }
+
+  workspaceRoot() {
+    try {
+      const c = this.app.workspace && this.app.workspace.containerEl;
+      if (c && c.querySelectorAll) return c;
+    } catch (e) { /* 忽略 */ }
+    return (typeof document !== 'undefined' ? document.body : null);
+  }
+
+  /** 只增强工作区里的表格：设置面板 / 插件列表等 UI 表格不能碰。 */
+  enhanceAllIn(doc) {
+    const scope = doc === (typeof document !== 'undefined' ? document : null)
+      ? (this.workspaceRoot() || doc.body)
+      : doc.body;
+    if (!scope || !scope.querySelectorAll) return;
+    scope.querySelectorAll('table').forEach((t) => {
+      if (t.closest && t.closest('.modal, .menu, .prompt, .suggestion-container')) return;
+      try { this.enhance(t); } catch (e) { /* 单表失败不影响其它 */ }
+    });
+  }
+
+  bindExtraDocs() {
+    this.documents().forEach((d) => {
+      if (d === (typeof document !== 'undefined' ? document : null)) return;
+      try { this.enhanceAllIn(d); } catch (e) { /* 忽略 */ }
+    });
+  }
+
+  /** 窗口缩放 / 侧栏开合后重判「放不放得下」，否则宽表会一直停在旧判断上。 */
+  bindResize() {
+    if (typeof window === 'undefined' || !window.addEventListener) return;
+    this._onResize = () => {
+      // 缩放事件密集，攒一下再算；重判只读一次宽度，不逐帧测量
+      this.later('resize', () => {
+        this.documents().forEach((d) => {
+          try {
+            d.querySelectorAll('.' + TABLE_CLASS).forEach((t) => {
+              try { this.refreshScroll(t); } catch (e) { /* 忽略 */ }
+            });
+          } catch (e) { /* 忽略 */ }
+        });
+      }, 150);
+    };
+    window.addEventListener('resize', this._onResize);
+  }
+
+  /** 统一观察器：Live Preview 里表格会反复重建，新表要补增强。 */
+  observe() {
+    if (this._observer || typeof MutationObserver === 'undefined') return;
+    const targets = [];
+    this.documents().forEach((d) => {
+      const root = d === (typeof document !== 'undefined' ? document : null)
+        ? (this.workspaceRoot() || d.body)
+        : d.body;
+      if (root) targets.push(root);
+    });
+    if (!targets.length) return;
+
+    let pending = false;
+    const run = () => {
+      pending = false;
+      this.documents().forEach((d) => {
+        try {
+          d.querySelectorAll('table:not(.' + DONE_CLASS + ')').forEach((t) => {
+            if (t.closest && t.closest('.modal, .menu, .prompt, .suggestion-container')) return;
+            try { this.enhance(t); } catch (e) { /* 忽略 */ }
+          });
+        } catch (e) { /* 忽略 */ }
+      });
+    };
+
+    this._observer = new MutationObserver(() => {
+      if (pending) return;
+      pending = true;
+      this.later('dom', run, 60);
+    });
+    targets.forEach((t) => {
+      try {
+        this._observer.observe(t, { childList: true, subtree: true });
+      } catch (e) { /* 忽略 */ }
+    });
+  }
+
+  /** 一次性定时器，统一登记以便卸载时清理。 */
+  later(key, fn, ms) {
+    this.cancel(key);
+    const t = setTimeout(() => {
+      this._timers.delete(t);
+      try { fn(); } catch (e) { this.warn('定时任务失败', e); }
+    }, ms);
+    t.__ptmKey = key;
+    this._timers.add(t);
+    return t;
+  }
+
+  cancel(key) {
+    this._timers.forEach((t) => {
+      if (t.__ptmKey === key) {
+        clearTimeout(t);
+        this._timers.delete(t);
+      }
+    });
+  }
+
+  /* ============================ 表格身份与元数据 ============================ */
+
+  /** 表头文字拼接后的哈希。与主插件同算法，两个插件才能认成同一张表。 */
+  tableKey(table) {
+    const hr = table && table.querySelector ? table.querySelector('thead tr') : null;
+    if (!hr) return '';
+    let t = '';
+    hr.querySelectorAll('th').forEach((th) => {
+      let txt = '';
+      try {
+        const clone = th.cloneNode(true);
+        // 自己的手柄会污染文字，必须摘掉再算
+        clone.querySelectorAll('.' + COL_RZ + ', .' + ROW_RZ).forEach((n) => n.remove());
+        txt = (clone.textContent || '').trim();
+      } catch (e) { txt = (th.textContent || '').trim(); }
+      // 合并记号不参与身份（本插件不处理合并，但主插件写过的表也要认得出）
+      t += (/^(\^\^|<)$/.test(txt) ? '' : txt) + '|';
+    });
+    return 't' + hashCode(t);
+  }
+
+  metaKeyOf(table) {
+    const k = this.tableKey(table);
+    if (!k || k.length < 2) return '';
+    const n = parseInt(k.slice(1), 10);
+    if (isNaN(n)) return '';
+    return hashToKey(n);
+  }
+
+  activeFile() {
+    try {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (view && view.file) return view.file;
+      return this.app.workspace.getActiveFile ? this.app.workspace.getActiveFile() : null;
+    } catch (e) { return null; }
+  }
+
+  fileMetaMap(file) {
+    const f = file || this.activeFile();
+    if (!f) return {};
+    const hit = this._metaCache.get(f.path);
+    if (hit) return hit;
+    let raw = '';
+    try {
+      const cache = this.app.metadataCache && this.app.metadataCache.getFileCache(f);
+      const fm = cache && cache.frontmatter;
+      if (fm && fm[FM_KEY] !== undefined) raw = fm[FM_KEY];
+    } catch (e) { raw = ''; }
+    const map = parseMetaProp(raw);
+    this._metaCache.set(f.path, map);
+    return map;
+  }
+
+  tableMeta(table) {
+    const key = this.metaKeyOf(table);
+    const empty = { cw: [], rh: [], hh: 0, hidden: false, mergesRaw: '', snapRaw: '', ha: undefined };
+    if (!key) return empty;
+    const map = this.fileMetaMap();
+    return map[key] || empty;
+  }
+
+  setTableMeta(table, patch) {
+    const key = this.metaKeyOf(table);
+    if (!key) return false;
+    const map = this.fileMetaMap();
+    const cur = map[key] || { cw: [], rh: [], hh: 0, hidden: false, mergesRaw: '', snapRaw: '', ha: undefined };
+    map[key] = Object.assign({}, cur, patch || {});
+    this.scheduleSave();
+    return true;
+  }
+
+  scheduleSave() {
+    try {
+      const f = this.activeFile();
+      if (f && f.path) this._savePath = f.path;
+    } catch (e) { /* 忽略 */ }
+    this.later('metaSave', () => { this.flushSave(); }, SAVE_DELAY);
+  }
+
+  async flushSave() {
+    const want = this._savePath;
+    this._savePath = '';
+    let file = this.activeFile();
+    // 节流窗口里换了笔记：按路径把上一篇找回来写完，别写到别人身上
+    if (want && (!file || file.path !== want)) {
+      let alt = null;
+      try {
+        const vault = this.app.vault;
+        if (vault && typeof vault.getAbstractFileByPath === 'function') alt = vault.getAbstractFileByPath(want);
+      } catch (e) { alt = null; }
+      file = alt || null;
+    }
+    if (!file) return false;
+
+    const value = buildMetaProp(this.fileMetaMap(file));
+    if (this._lastWritten && this._lastWritten.path === file.path
+      && this._lastWritten.value === value) return true;
+
+    const how = await this.writeMetaProp(file, value);
+    if (!how) return false;
+    // 缓存保留：metadataCache 晚一拍才更新，清早了会把旧值读回来，列宽会弹回去
+    this._lastWritten = { path: file.path, value };
+    return true;
+  }
+
+  editorForFile(file) {
+    if (!file) return null;
+    try {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (!view || !view.editor || !view.file) return null;
+      if (view.file.path !== file.path) return null;
+      const ed = view.editor;
+      if (typeof ed.getValue !== 'function' || typeof ed.replaceRange !== 'function'
+        || typeof ed.offsetToPos !== 'function') return null;
+      return ed;
+    } catch (e) { return null; }
+  }
+
+  /** 写盘：编辑器优先（内容最准、可撤销），其次 vault.process。 */
+  async writeMetaProp(file, value) {
+    const verify = (next) => metaPropFromText(next) === String(value || '');
+
+    const ed = this.editorForFile(file);
+    if (ed) {
+      try {
+        const text = String(ed.getValue() || '');
+        const next = applyMetaProp(text, value);
+        if (next == null) return 'nochange';
+        const d = textDiff(text, next);
+        if (d) ed.replaceRange(d.insert, ed.offsetToPos(d.from), ed.offsetToPos(d.to));
+        if (!verify(next)) this.warn('属性写入后校验不一致（编辑器路径）');
+        return 'editor';
+      } catch (e) {
+        this.warn('编辑器写属性失败，改用 vault.process', e);
+      }
+    }
+
+    try {
+      const vault = this.app.vault;
+      if (vault && typeof vault.process === 'function') {
+        let out = '';
+        await vault.process(file, (data) => {
+          const next = applyMetaProp(data, value);
+          if (next == null) { out = String(data || ''); return data; }
+          out = next;
+          return next;
+        });
+        if (!verify(out)) this.warn('属性写入后校验不一致（vault 路径）');
+        return 'vault';
+      }
+    } catch (e) {
+      this.warn('vault.process 写属性失败', e);
+    }
+    return '';
+  }
+
+  /* ---------- 增强主流程 ---------- */
+
+  /**
+   * 主插件是否启用。两者都启用时必然会争同一张表（两套手柄、两套滚动容器），
+   * 所以只要主插件在运行，本插件就整体让位 —— 它本来就是「极简替代品」，
+   * 不是叠加增强。
+   */
+  mainPluginActive() {
+    try {
+      const pm = this.app && this.app.plugins;
+      if (pm && pm.enabledPlugins && typeof pm.enabledPlugins.has === 'function') {
+        return pm.enabledPlugins.has('penge-table-plus');
+      }
+    } catch (e) { /* 忽略 */ }
+    return false;
+  }
+
+  enhance(table) {
+    if (!table || !table.classList || table.classList.contains(DONE_CLASS)) return;
+    // 主插件已经处理过的表跳过，避免两套手柄叠在一起
+    if (table.classList.contains('penge-done')) return;
+    if (this.mainPluginActive()) {
+      if (!this._warnedCoexist) {
+        this._warnedCoexist = true;
+        this.warn('检测到 Penge Table Plus 已启用，Minus 让位不再处理表格；如需极简版请停用 Plus。');
+      }
+      return;
+    }
+    const thead = table.querySelector('thead');
+    const tbody = table.querySelector('tbody');
+    if (!thead || !tbody || !tbody.querySelector('tr')) return;
+
+    table.classList.add(DONE_CLASS, TABLE_CLASS);
+
+    try { this.applyHeaderAlign(table); } catch (e) { /* 忽略 */ }
+    try { this.buildCols(table); } catch (e) { this.warn('列宽初始化失败', e); }
+    try { this.applyRowHeights(table); } catch (e) { this.warn('行高初始化失败', e); }
+    try { this.bindResizers(table); } catch (e) { this.warn('手柄绑定失败', e); }
+    try { this.renderCellLists(table); } catch (e) { /* 忽略 */ }
+    try { this.refreshScroll(table); } catch (e) { /* 忽略 */ }
+  }
+
+  cleanTable(table) {
+    if (!table) return;
+    try {
+      table.querySelectorAll('.' + COL_RZ + ', .' + ROW_RZ).forEach((n) => n.remove());
+    } catch (e) { /* 忽略 */ }
+    try {
+      table.classList.remove(TABLE_CLASS, DONE_CLASS, FIXED_CLASS,
+        'ptm-ha-l', 'ptm-ha-c', 'ptm-ha-r', 'ptm-resizing', 'ptm-row-resizing');
+    } catch (e) { /* 忽略 */ }
+    this.clearScroll(table);
+  }
+
+  /* ---------- 功能 4：标题行对齐 ---------- */
+
+  /**
+   * 表头默认居中。笔记里已记录 ha 时按记录来（主插件写的 l/r 不会被抹掉）。
+   * 只压 thead，正文列对齐不动。
+   */
+  applyHeaderAlign(table) {
+    const a = this.tableMeta(table).ha;
+    const pick = (a === 'l' || a === 'r') ? a : 'c';
+    ['l', 'c', 'r'].forEach((x) => table.classList.remove('ptm-ha-' + x));
+    table.classList.add('ptm-ha-' + pick);
+  }
+
+  /* ---------- 功能 1a：列宽 ---------- */
+
+  buildCols(table) {
+    const ths = Array.from(table.querySelectorAll('thead tr:first-child th'));
+    if (!ths.length) return;
+
+    // 列数以表头跨列总数为准（表头被合并时 th 会少于真实列数）
+    let colCount = 0;
+    ths.forEach((th) => {
+      colCount += parseInt(th.getAttribute('colspan') || '1', 10) || 1;
+    });
+    if (!colCount) return;
+
+    let cg = table.querySelector('colgroup');
+    if (cg) cg.remove();
+    cg = table.ownerDocument.createElement('colgroup');
+
+    const saved = this.tableMeta(table).cw || [];
+    for (let c = 0; c < colCount; c++) {
+      const col = table.ownerDocument.createElement('col');
+      col.dataset.col = String(c);
+      const w = saved[c];
+      if (w) col.style.width = w + 'px';
+      cg.appendChild(col);
+    }
+    table.insertBefore(cg, table.firstChild);
+    this.applyLayout(table);
+  }
+
+  /** 所有列都定过宽度 → 固定布局（拖动精确、可压得很窄）；否则交给浏览器自动排版。 */
+  applyLayout(table) {
+    const cols = Array.from(table.querySelectorAll('colgroup col'));
+    const allFixed = cols.length > 0 && cols.every((c) => c.style.width);
+    table.classList.toggle(FIXED_CLASS, allFixed);
+    if (allFixed) {
+      let sum = 0;
+      cols.forEach((c) => { sum += parseFloat(c.style.width) || 0; });
+      table.style.width = Math.round(sum) + 'px';
+    } else {
+      table.style.removeProperty('width');
+    }
+  }
+
+  /**
+   * 量出每一列的右边界。不直接用表头：表头被合并时 th 数量与真实列数不一致。
+   * 挑一行「没有隐藏格、跨列总数最大」的行来量，它的右缘正好落在列边界上。
+   */
+  columnEdges(table) {
+    const rows = Array.from(table.querySelectorAll('tr')).map((tr) =>
+      Array.from(tr.children).filter((c) => c.tagName === 'TD' || c.tagName === 'TH'));
+    const clean = rows.filter((cells) => cells.length
+      && cells[0].getBoundingClientRect().width > 0);
+    if (!clean.length) return [];
+
+    let best = clean[0];
+    let bestScore = -1;
+    clean.forEach((cells) => {
+      const spans = cells.map((c) => parseInt(c.getAttribute('colspan') || '1', 10) || 1);
+      const sum = spans.reduce((a, b) => a + b, 0);
+      const score = (spans.every((s) => s === 1) ? 1000 : 0) + sum;
+      if (score > bestScore) { bestScore = score; best = cells; }
+    });
+
+    let acc = 0;
+    return best.map((cell) => {
+      acc += parseInt(cell.getAttribute('colspan') || '1', 10) || 1;
+      return { col: acc - 1, right: cell.getBoundingClientRect().right };
+    });
+  }
+
+  /** 用几何位置反查「这格右缘属于第几列」：合并之后仍能对齐。 */
+  resolveColIndex(cell) {
+    const table = cell.closest('table');
+    if (!table) return -1;
+    const edges = this.columnEdges(table);
+    if (!edges.length) return -1;
+    const right = cell.getBoundingClientRect().right;
+    let best = edges[0].col;
+    let bestD = Infinity;
+    edges.forEach((e) => {
+      const d = Math.abs(e.right - right);
+      if (d < bestD) { bestD = d; best = e.col; }
+    });
+    return best;
+  }
+
+  /* ---------- 功能 1b：行高 ---------- */
+
+  applyRowHeights(table) {
+    const meta = this.tableMeta(table);
+    const saved = meta.rh || [];
+    table.querySelectorAll('tbody tr').forEach((tr, i) => {
+      const h = saved[i];
+      if (!h) return;
+      tr.style.height = h + 'px';
+      Array.from(tr.children).forEach((td) => { td.style.height = h + 'px'; });
+    });
+    const headTr = table.querySelector('thead tr');
+    if (meta.hh && headTr) {
+      headTr.style.height = meta.hh + 'px';
+      Array.from(headTr.children).forEach((th) => { th.style.height = meta.hh + 'px'; });
+    }
+  }
+
+  /* ---------- 功能 1c：手柄与拖动 ---------- */
+
+  /**
+   * 每一格的右缘挂竖热区、下缘挂横热区。
+   * 热区一律留在本格内侧：探进邻格会把「点邻格」变成「拖本格」，
+   * 在合并格附近尤其明显。
+   */
+  bindResizers(table) {
+    const thead = table.querySelector('thead');
+    const tbody = table.querySelector('tbody');
+    const doc = table.ownerDocument;
+
+    table.querySelectorAll('tr').forEach((tr) => {
+      const inHead = !!(thead && thead.contains(tr));
+      const bodyIdx = inHead || !tbody ? -1 : Array.from(tbody.querySelectorAll('tr')).indexOf(tr);
+
+      Array.from(tr.children).forEach((cell) => {
+        if (cell.tagName !== 'TD' && cell.tagName !== 'TH') return;
+
+        if (!directChildByClass(cell, COL_RZ)) {
+          const rz = doc.createElement('div');
+          rz.className = COL_RZ;
+          rz.setAttribute('aria-hidden', 'true');
+          cell.appendChild(rz);
+          rz.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const idx = this.resolveColIndex(cell);
+            if (idx < 0) return;
+            this.holdToDrag(rz, e,
+              () => this.startColResize(table, idx, e),
+              () => {
+                const out = [];
+                table.querySelectorAll('.' + COL_RZ).forEach((r) => {
+                  const host = r.parentElement;
+                  if (host && this.resolveColIndex(host) === idx) out.push(r);
+                });
+                return out.length ? out : [rz];
+              });
+          });
+        }
+
+        if (!directChildByClass(cell, ROW_RZ)) {
+          const rz = doc.createElement('div');
+          rz.className = ROW_RZ;
+          rz.setAttribute('aria-hidden', 'true');
+          cell.appendChild(rz);
+          rz.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.holdToDrag(rz, e,
+              () => this.startRowResize(table, tr, inHead, bodyIdx, e),
+              () => {
+                const list = Array.from(tr.querySelectorAll('.' + ROW_RZ));
+                return list.length ? list : [rz];
+              });
+          });
+        }
+      });
+    });
+  }
+
+  /**
+   * 长按才进入拖动：短按、或按下就移动，一律当误触放弃 ——
+   * 这样在单元格里选字不会意外改掉列宽。
+   * getGroup() 返回「同一条线」上的所有热区，蓄力时整条线一起亮。
+   */
+  holdToDrag(el, ev, start, getGroup) {
+    const x0 = ev.clientX;
+    const y0 = ev.clientY;
+    let settled = false;
+    let group = [el];
+    try {
+      const g = getGroup ? getGroup() : null;
+      if (g && g.length) group = g;
+    } catch (e) { group = [el]; }
+
+    const arming = (on) => {
+      group.forEach((n) => {
+        if (!n || !n.classList) return;
+        if (on) n.classList.add('ptm-arming');
+        else n.classList.remove('ptm-arming');
+      });
+    };
+
+    const stopTimer = () => {
+      if (settled) return false;
+      settled = true;
+      this.cancel('holdDrag');
+      stopDrag();
+      arming(false);
+      return true;
+    };
+    const onMove = (e) => {
+      if (Math.abs(e.clientX - x0) > HOLD_TOL || Math.abs(e.clientY - y0) > HOLD_TOL) stopTimer();
+    };
+    const onUp = () => stopTimer();
+
+    const stopDrag = this.dragSession(onMove, onUp);
+    arming(true);
+
+    this.later('holdDrag', () => {
+      if (!stopTimer()) return;
+      try { start(); } catch (e) { this.warn('开始拖动失败', e); }
+    }, HOLD_DELAY);
+  }
+
+  dragSession(onMove, onUp) {
+    const doc = typeof document !== 'undefined' ? document : null;
+    if (!doc) return () => {};
+    const move = (e) => { try { onMove(e); } catch (err) { /* 忽略 */ } };
+    const up = (e) => { try { onUp(e); } catch (err) { /* 忽略 */ } cleanup(); };
+    const cleanup = () => {
+      doc.removeEventListener('pointermove', move, true);
+      doc.removeEventListener('pointerup', up, true);
+      doc.removeEventListener('pointercancel', up, true);
+    };
+    doc.addEventListener('pointermove', move, true);
+    doc.addEventListener('pointerup', up, true);
+    doc.addEventListener('pointercancel', up, true);
+    return cleanup;
+  }
+
+  startColResize(table, colIdx, e) {
+    const cols = Array.from(table.querySelectorAll('colgroup col'));
+    const col = cols[colIdx];
+    if (!col) return;
+
+    const edges = this.columnEdges(table);
+    const t0 = table.getBoundingClientRect();
+    const widths = edges.map((ed, i) => Math.round(ed.right - (i > 0 ? edges[i - 1].right : t0.left)));
+    if (!widths[colIdx]) return;
+
+    const startX = e.clientX;
+    // 先把当前实际宽度冻结成像素，再切固定布局：被拖的列才能继续缩窄
+    cols.forEach((c, i) => {
+      if (!c.style.width && widths[i]) c.style.width = widths[i] + 'px';
+    });
+    table.classList.add(FIXED_CLASS);
+    this.applyLayout(table);
+
+    const tRect = table.getBoundingClientRect();
+    const startW = widths[colIdx] || 100;
+    const before = widths.slice(0, colIdx).reduce((a, b) => a + b, 0);
+
+    const doc = table.ownerDocument;
+    const guide = doc.createElement('div');
+    guide.className = COL_GUIDE;
+    guide.style.top = tRect.top + 'px';
+    guide.style.height = tRect.height + 'px';
+    guide.style.left = (tRect.left + before + startW) + 'px';
+    (doc.body || doc.documentElement).appendChild(guide);
+    table.classList.add('ptm-resizing');
+
+    const move = (ev) => {
+      const w = Math.max(MIN_COL_W, Math.round(startW + (ev.clientX - startX)));
+      col.style.width = w + 'px';
+      this.applyLayout(table);
+      const r = table.getBoundingClientRect();
+      guide.style.left = (r.left + before + w) + 'px';
+      guide.style.top = r.top + 'px';
+      guide.style.height = r.height + 'px';
+    };
+    let stopDrag = null;
+    const up = () => {
+      if (stopDrag) { stopDrag(); stopDrag = null; }
+      table.classList.remove('ptm-resizing');
+      if (guide.parentNode) guide.remove();
+      this.saveColWidths(table);
+      this.refreshScroll(table);
+    };
+    stopDrag = this.dragSession(move, up);
+  }
+
+  startRowResize(table, tr, inHead, bodyIdx, e) {
+    const startY = e.clientY;
+    const startH = Math.round(tr.getBoundingClientRect().height);
+    this.freezeLayout(table);
+
+    const tRect = table.getBoundingClientRect();
+    const trRect0 = tr.getBoundingClientRect();
+    const doc = table.ownerDocument;
+    const guide = doc.createElement('div');
+    guide.className = ROW_GUIDE;
+    guide.style.left = tRect.left + 'px';
+    guide.style.width = tRect.width + 'px';
+    guide.style.top = trRect0.bottom + 'px';
+    (doc.body || doc.documentElement).appendChild(guide);
+    table.classList.add('ptm-row-resizing');
+
+    const move = (ev) => {
+      const h = Math.max(MIN_ROW_H, Math.round(startH + (ev.clientY - startY)));
+      tr.style.height = h + 'px';
+      Array.from(tr.children).forEach((td) => { td.style.height = h + 'px'; });
+      const r = table.getBoundingClientRect();
+      guide.style.left = r.left + 'px';
+      guide.style.width = r.width + 'px';
+      guide.style.top = (tr.getBoundingClientRect().top + h) + 'px';
+    };
+    let stopDrag = null;
+    const up = () => {
+      if (stopDrag) { stopDrag(); stopDrag = null; }
+      table.classList.remove('ptm-row-resizing');
+      if (guide.parentNode) guide.remove();
+      if (inHead) this.saveHeaderHeight(table);
+      else this.saveRowHeights(table);
+      this.refreshScroll(table);
+    };
+    stopDrag = this.dragSession(move, up);
+  }
+
+  /** 行高要压过内容高度，必须先把表格切成固定布局。 */
+  freezeLayout(table) {
+    if (table.classList.contains(FIXED_CLASS) && table.style.width) return;
+    const cols = Array.from(table.querySelectorAll('colgroup col'));
+    const edges = this.columnEdges(table);
+    const t0 = table.getBoundingClientRect();
+    const widths = edges.map((ed, i) => Math.round(ed.right - (i > 0 ? edges[i - 1].right : t0.left)));
+    cols.forEach((c, i) => {
+      if (!c.style.width && widths[i]) c.style.width = widths[i] + 'px';
+    });
+    this.applyLayout(table);
+  }
+
+  saveColWidths(table) {
+    const arr = [];
+    table.querySelectorAll('colgroup col').forEach((c) => {
+      const w = parseFloat(c.style.width);
+      if (w) arr[+c.dataset.col] = Math.round(w);
+    });
+    if (!this.metaKeyOf(table)) return;
+    this.setTableMeta(table, { cw: arr.some((x) => x) ? arr : [] });
+  }
+
+  saveRowHeights(table) {
+    const arr = [];
+    table.querySelectorAll('tbody tr').forEach((tr, i) => {
+      const h = parseFloat(tr.style.height);
+      if (h) arr[i] = Math.round(h);
+    });
+    if (!this.metaKeyOf(table)) return;
+    this.setTableMeta(table, { rh: arr.some((x) => x) ? arr : [] });
+  }
+
+  saveHeaderHeight(table) {
+    const tr = table.querySelector('thead tr');
+    if (!tr) return;
+    const h = Math.round(tr.getBoundingClientRect().height);
+    if (!this.metaKeyOf(table)) return;
+    this.setTableMeta(table, { hh: h });
+  }
+
+  /* ---------- 功能 2：横向滚动 ---------- */
+
+  /** 表格外面那个「宽度由窗口决定」的容器：编辑态 .cm-table-widget，阅读态 .table-wrapper。 */
+  scrollHost(table) {
+    if (!table || !table.closest) return null;
+    let host = null;
+    try { host = table.closest('.cm-table-widget'); } catch (e) { host = null; }
+    if (host) return host;
+    try { host = table.closest('.table-wrapper'); } catch (e) { host = null; }
+    if (host) return host;
+
+    try {
+      const parent = table.parentNode;
+      if (!parent) return null;
+      if (parent.classList && parent.classList.contains(OWN_SCROLL_CLASS)) return parent;
+      const wrap = table.ownerDocument.createElement('div');
+      wrap.className = OWN_SCROLL_CLASS;
+      parent.insertBefore(wrap, table);
+      wrap.appendChild(table);
+      return wrap;
+    } catch (e) { return null; }
+  }
+
+  /**
+   * 只有真的放不下才把容器变成滚动框：
+   * overflow-x 一旦不是 visible，另一轴会被规范强制算成 auto，会裁掉超出的东西。
+   * 窄表不该为此付出代价。
+   */
+  refreshScroll(table) {
+    const host = this.scrollHost(table);
+    if (!host || !host.classList) return null;
+
+    let need = true;
+    try {
+      const tw = Math.round(table.getBoundingClientRect().width || 0);
+      const vw = Math.round(host.clientWidth || 0);
+      if (tw && vw) need = tw > vw + 2;
+    } catch (e) { need = true; }
+
+    if (!need) {
+      this.clearScroll(table);
+      return null;
+    }
+
+    if (!host.classList.contains(NSCROLL_CLASS)) {
+      host.classList.add(NSCROLL_CLASS);
+      // 鼠标左右倾斜滚轮（WheelLeft / WheelRight）本身产生 deltaX，原生即可滚动；
+      // 这里只补 shift + 竖向滚轮 这个常见习惯。
+      if (!host.__ptmWheel) {
+        host.__ptmWheel = (ev) => {
+          if (ev.deltaX || !ev.shiftKey) return;
+          if (host.scrollWidth <= host.clientWidth) return;
+          host.scrollLeft += ev.deltaY;
+          ev.preventDefault();
+        };
+        host.addEventListener('wheel', host.__ptmWheel, { passive: false });
+      }
+    }
+    return host;
+  }
+
+  clearScroll(table) {
+    try {
+      const host = table && table.closest ? table.closest('.' + NSCROLL_CLASS) : null;
+      if (host) {
+        host.classList.remove(NSCROLL_CLASS);
+        if (host.__ptmWheel) {
+          host.removeEventListener('wheel', host.__ptmWheel);
+          host.__ptmWheel = null;
+        }
+      }
+    } catch (e) { /* 忽略 */ }
+    try {
+      const own = table && table.parentNode;
+      if (own && own.classList && own.classList.contains(OWN_SCROLL_CLASS)) {
+        if (own.parentNode) own.parentNode.insertBefore(table, own);
+        own.remove();
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /* ---------- 功能 3：单元格内列表 ---------- */
+
+  /**
+   * 把单元格里「一行一条」的列表文本排成真正的 <ul>/<ol>。
+   * 只处理列表：代码块、标题、引用、图片一概不碰（那是主插件的事）。
+   * 已处理过的格子打标记，重复调用零成本。
+   */
+  renderCellLists(table) {
+    table.querySelectorAll('tbody td').forEach((td) => {
+      try { this.renderCellList(td); } catch (e) { /* 单格失败不影响其它 */ }
+    });
+  }
+
+  /**
+   * 一行文字 → 一个 .ptm-ln 行块。
+   *
+   * 为什么要包行块：.ptm-ln 是块级容器，text-indent 只作用于块的第一行 ——
+   *   · 主动换行（源码里的 <br>）→ 新行块的第一行，带上缩进；
+   *   · 自动折行（一行太长被挤下去）→ 落在行块左边缘 = 顶格，不缩进。
+   * 不包行块时 li 整块带缩进，软折行也跟着缩进，就是「被挤下去的字还带缩进」。
+   * 这与主插件 splitCellLines() 是同一套思路，只是这里直接由解析结果生成行块。
+   */
+  makeLine(doc, cellNodes, stripMarker) {
+    // 用 div 而不是 span：行块是块级容器，阅读模式下节点里可能还带着 <p>，
+    // span 套块级元素不合法，会连带把行距搞乱。
+    const ln = doc.createElement('div');
+    ln.className = 'ptm-ln';
+    let needStrip = !!stripMarker;
+    for (const n of cellNodes) {
+      if (!needStrip) { ln.appendChild(n); continue; }
+      if (n.nodeType === 3) {
+        const s = String(n.nodeValue || '');
+        const m = /^(\s*)(?:[-*+]|\d+[.)])\s+/.exec(s);
+        if (m) {
+          const rest = s.slice(m[0].length);
+          if (rest) ln.appendChild(doc.createTextNode(rest));
+          needStrip = false;
+          continue;
+        }
+      }
+      ln.appendChild(n);
+    }
+    return ln;
+  }
+
+  /**
+   * 接管单元格里**已经存在**的 <ol>/<ul>。
+   *
+   * 阅读模式下 Obsidian 会自己把 `1. xxx` / `- xxx` 渲染成真列表，那种列表的
+   * li 带着 16px 横向 padding：文字对齐在 padding 之后，软折行也只能退到 padding
+   * 边缘 —— 永远顶不到格，续行也拿不到缩进。
+   * 这里照主插件 splitCellLines() 的做法，把 li 里的 <br> 拆成 .ptm-ln 行块并挂
+   * ptm-ln-list，序号改由 CSS 的 counter 绝对定位绘制、padding 归零。
+   *
+   * 整列预检：要么整列都拆成功，要么整列一点不动，绝不留下
+   * 「同一个列表里有的 li 有行块、有的没有」的混合态（那种状态下序号会压在裸文字上）。
+   * 嵌套列表、任务清单、含代码块 / 引用 / 段落结构的整列交回原生。
+   */
+  splitExistingLists(root) {
+    let lists;
+    try { lists = Array.from(root.querySelectorAll('ol, ul')); } catch (e) { return 0; }
+    let done = 0;
+    for (const list of lists) {
+      if (!list || !list.children) continue;
+      // 幂等：本插件已经接管过的列表原样跳过
+      if (list.classList && list.classList.contains('ptm-ln-list')) continue;
+      // 只认顶层列表：祖先链里还有 ol / ul / li 就是嵌套，缩进是层级信息，交回原生
+      let nested = false;
+      let up = list.parentElement || list.parentNode;
+      while (up && up !== root) {
+        const t = up.tagName;
+        if (t === 'OL' || t === 'UL' || t === 'LI') { nested = true; break; }
+        up = up.parentElement || up.parentNode;
+      }
+      if (nested) continue;
+      // 任务清单不接管（勾选框靠负 margin 定位，转成普通条目会错位）
+      let hasBox = false;
+      try { hasBox = !!list.querySelector('input[type="checkbox"], .task-list-item-checkbox, input'); } catch (e) { /* 忽略 */ }
+      if (hasBox) continue;
+      const items = Array.from(list.children).filter((n) => n.tagName === 'LI');
+      if (!items.length) continue;
+      // 整列预检：有嵌套结构或段落包裹就整列不动
+      let blocked = false;
+      for (const li of items) {
+        try { if (li.querySelector('ol, ul, pre, table, blockquote, p')) { blocked = true; break; } } catch (e) { /* 忽略 */ }
+      }
+      if (blocked) continue;
+
+      const doc = list.ownerDocument || root.ownerDocument;
+      let split = 0;
+      for (const li of items) {
+        try {
+          const source = Array.from(li.childNodes || []);
+          const lines = [[]];
+          for (const n of source) {
+            if (n && n.tagName === 'BR') lines.push([]);
+            else if (n) lines[lines.length - 1].push(n);
+          }
+          const built = lines.map((ls) => this.makeLine(doc, ls, false));
+          li.textContent = '';
+          built.forEach((ln) => li.appendChild(ln));
+          split++;
+        } catch (e) { /* 单条失败不影响其它 */ }
+      }
+      if (split !== items.length) continue;
+      /* 序号仍由原生 marker 绘制，<ol start> 天然生效，不必再校准 counter。
+         这里只把列表挂上类，交给 CSS 处理行块与缩进。 */
+      list.classList.add('ptm-ln-list');
+      done++;
+    }
+    return done;
+  }
+
+  renderCellList(td) {
+    if (!td) return;
+    // 正在编辑的格子不碰，否则会把编辑器节点搬走
+    if (td.querySelector('.cm-editor, .cm-content, textarea, input')) return;
+
+    const wrap = directChildByClass(td, 'table-cell-wrapper') || td;
+    if (!wrap) return;
+    // 已有列表（阅读模式下列表是 Obsidian 自己渲染的）→ 接管它，而不是绕过去
+    try { this.splitExistingLists(wrap); } catch (e) { /* 忽略 */ }
+    // 已有列表 / 代码块 / 引用 / 嵌套表 → 不再自己生成。
+    // 这一条同时充当幂等判据：处理过的格子必然含 ul/ol，重复调用直接返回。
+    if (wrap.querySelector('ul, ol, pre, blockquote, table')) return;
+
+    /* 收集参与切行的节点。阅读模式下单元格内容可能被 <p> 包着，
+       这里把 <p> 当透明容器、只取它的子节点，否则一整个 <p> 会被当成一行，
+       里面的 <br> 再也切不开。
+       只在内存里展开、先不动 DOM：万一后面判定这格不该处理直接返回，
+       单元格必须保持原样，不能因为我们「看过一眼」就少掉 <p> 的间距。 */
+    const flat = [];
+    const take = (n) => {
+      if (!n) return;
+      if (n.nodeType === 1 && n.tagName === 'P') {
+        Array.from(n.childNodes).forEach(take);
+        return;
+      }
+      flat.push(n);
+    };
+    Array.from(wrap.childNodes).forEach(take);
+    const nodes = flat;
+    if (!nodes.length) return;
+    const lines = [[]];
+    for (const n of nodes) {
+      if (n.tagName === 'BR') lines.push([]);
+      else lines[lines.length - 1].push(n);
+    }
+    const texts = lines.map((ls) => ls.map((n) => n.textContent || '').join(''));
+    const isListLine = (t) => /^(\s*)(?:([-*+])|(\d+)[.)])\s+\S/.test(t);
+    if (!texts.some(isListLine)) return;
+    // 任务清单（- [ ] / - [x]）本插件不接管：转成普通列表会把方括号变成正文，
+    // 转成勾选框又等于实现清单功能，两者都超出「极简」的范围。整格交回原生。
+    if (texts.some((t) => /^\s*[-*+]\s+\[[ xX]\]/.test(t))) return;
+
+    const doc = td.ownerDocument;
+    const frag = doc.createDocumentFragment();
+    let list = null;
+    let li = null;
+    let kind = '';
+    let level = 0;
+    let first = 0;
+    let changed = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      const t = texts[i];
+      /* ★ 续行归属：行首不是列表标记的行，只要当前还在某一条目里，就并进这条
+         条目当行块，而不是把列表切断。
+         切断的后果有两个：一条内部主动换行的字会掉到列表外面（没有缩进，
+         也不跟着条目走），而且每条都成了独立 <ol> 里唯一的 <li> —— CSS 的
+         `li + li` 再也匹配不到，条目间距看起来就完全没生效。 */
+      if (!isListLine(t)) {
+        if (li) {
+          li.appendChild(this.makeLine(doc, lines[i], false));
+          changed = true;
+          continue;
+        }
+        // 列表之外的普通行：单独一块，不改变原有排版
+        const p = doc.createElement('div');
+        p.className = 'ptm-line';
+        p.appendChild(this.makeLine(doc, lines[i], false));
+        frag.appendChild(p);
+        // 列表已被这段普通文字打断，后面再出现列表行要另起一个列表，
+        // 否则会追加到前面那个已结束的列表尾部，条目顺序全乱。
+        list = null;
+        li = null;
+        kind = '';
+        level = 0;
+        first = 0;
+        continue;
+      }
+      const ordered = /^\s*\d+[.)]\s+/.test(t);
+      const lv = Math.min(3, Math.floor((/^\s*/.exec(t)[0].replace(/\t/g, '  ').length) / 2));
+      const k = ordered ? 'ol' : 'ul';
+      // 类型或缩进层级变了才另起列表；同类同层级始终留在同一个列表里
+      if (!list || k !== kind || lv !== level) {
+        list = doc.createElement(k);
+        /* 挂类之后由 CSS 接管序号绘制（counter + 绝对定位），li 的 padding 归零。
+           这是「主动换行缩进对齐正文、自动折行顶格」能成立的前提，
+           与主插件 penge-ln-list 的做法一致。
+           层级缩进落在列表元素自己身上，不落在 li 上 —— li 的横向 padding / margin
+           必须留给归零，否则软折行退不到左边缘。 */
+        list.className = 'ptm-ln-list';
+        if (lv > 0) list.style.marginInlineStart = (lv * 16) + 'px';
+        frag.appendChild(list);
+        kind = k;
+        level = lv;
+        first = 0;
+        li = null;
+      }
+      li = doc.createElement('li');
+      // 源码写 `3.` 时 Obsidian 会从 3 起编号，这里同步 start（序号仍是原生 marker，start 有效）
+      if (ordered && !first) {
+        const num = parseInt((/^\s*(\d+)/.exec(t) || [])[1], 10);
+        if (num > 1) list.setAttribute('start', String(num));
+        first = num || 1;
+      }
+      li.appendChild(this.makeLine(doc, lines[i], true));
+      list.appendChild(li);
+      changed = true;
+    }
+
+    if (!changed) return;
+    wrap.textContent = '';
+    wrap.appendChild(frag);
+  }
+}
+
+module.exports = PengeTableMinus;
+module.exports.default = PengeTableMinus;

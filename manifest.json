@@ -1,0 +1,9 @@
+{
+  "id": "penge-table-minus",
+  "name": "Penge Table Minus",
+  "version": "0.0.1",
+  "minAppVersion": "1.8.0",
+  "description": "Penge Table Plus的极简版本",
+  "author": "penge",
+  "isDesktopOnly": false
+}

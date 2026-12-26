@@ -1,0 +1,283 @@
+/* ===== Penge Table Minus ===== */
+/* 只做四件事：拖宽高、横向滚动、单元格内列表、标题行居中。
+   视觉沿用 Obsidian 原生表格，强调色统一用 --interactive-accent。
+   类名全部 ptm- 前缀，与 Penge Table Plus 的 penge- 互不干扰。 */
+
+/* ---------- 基础 ---------- */
+.ptm-table {
+  border-collapse: collapse;
+}
+
+.ptm-table th,
+.ptm-table td {
+  position: relative; /* 供列宽 / 行高热区定位 */
+}
+
+/* 所有列都定过宽度时切固定布局：拖动精确，列宽能压到比文字更窄 */
+.ptm-table.ptm-fixed {
+  table-layout: fixed;
+  /* 主题常给 table 设 min-width:100%，内联 width 压不过它，
+     固定布局下多出来的宽度会被重新摊给各列，导致「拖到某个宽度就下不去」。
+     归零后列宽完全由 <col> 决定。 */
+  min-width: 0 !important;
+}
+
+/* 固定布局下允许换行，否则缩列宽会被文字撑住 */
+.ptm-table.ptm-fixed th,
+.ptm-table.ptm-fixed td {
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ptm-table.ptm-fixed .table-cell-wrapper {
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* ---------- 功能 4：标题行居中 ---------- */
+/* 只压 thead，正文列对齐不受影响。 !important 用于压过主题按列写的对齐。 */
+.ptm-table.ptm-ha-l thead th { text-align: left !important; }
+.ptm-table.ptm-ha-c thead th { text-align: center !important; }
+.ptm-table.ptm-ha-r thead th { text-align: right !important; }
+
+/* ---------- 功能 1：列宽热区 ---------- */
+/* 平时不可见，鼠标移到右缘才浮出 2px 强调色竖线。
+   热区必须留在本格内侧：探进右邻格会把「点邻格」变成「拖本格」。 */
+.ptm-col-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 7px;
+  /* 列被拖窄时热区不能占满整格，否则点不进单元格。
+     40% 上限保证任何宽度下都留出可点的正文区。 */
+  max-width: 40%;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 6;
+  background: transparent;
+}
+
+.ptm-col-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 2px;
+  height: 100%;
+  background: var(--interactive-accent);
+  opacity: 0;
+  border-radius: 1px;
+  transition: opacity 0.12s ease;
+}
+
+.ptm-col-resizer:hover::after {
+  opacity: 0.55;
+}
+
+/* ---------- 功能 1：行高热区 ---------- */
+/* 贴在本格下缘的窄带，同样只压内侧，不抢下一行的点击。 */
+.ptm-row-resizer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  /* 同上：行被压矮时留出可点区域 */
+  max-height: 40%;
+  cursor: row-resize;
+  z-index: 6;
+  background: transparent;
+}
+
+.ptm-row-resizer::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--interactive-accent);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.ptm-row-resizer:hover::after {
+  opacity: 0.45;
+}
+
+/* 单元格进入编辑态时，热区会压住右缘 / 下缘，导致点不到文末定位光标。
+   只在非编辑态让热区收事件。 */
+.ptm-table td:has(.cm-editor) > .ptm-col-resizer,
+.ptm-table td:has(.cm-editor) > .ptm-row-resizer,
+.ptm-table td:has(textarea) > .ptm-col-resizer,
+.ptm-table td:has(textarea) > .ptm-row-resizer {
+  pointer-events: none;
+}
+
+/* ---------- 拖动导引线 ---------- */
+.ptm-col-guide {
+  position: fixed;
+  width: 2px;
+  background: var(--interactive-accent);
+  opacity: 0.9;
+  border-radius: 1px;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.ptm-row-guide {
+  position: fixed;
+  height: 2px;
+  background: var(--interactive-accent);
+  opacity: 0.9;
+  border-radius: 1px;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.ptm-table.ptm-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.ptm-table.ptm-row-resizing {
+  cursor: row-resize;
+  user-select: none;
+}
+
+/* ---------- 长按蓄力（防误触） ---------- */
+/* 按住时线条由淡转实；松开或移动超过阈值即取消。 */
+.ptm-col-resizer.ptm-arming::after,
+.ptm-row-resizer.ptm-arming::after {
+  opacity: 1;
+  animation: ptm-arm 500ms linear forwards;
+}
+
+@keyframes ptm-arm {
+  from { opacity: 0.25; }
+  to { opacity: 1; }
+}
+
+/* ---------- 功能 3：单元格内列表 ---------- */
+/* 只压上下间距，不碰 line-height —— 后者会连「自动折行」一起撑开。
+   缩进用 Obsidian 自己的 --size-4-4，和编辑态的左间距保持一致。 */
+.ptm-table td ul,
+.ptm-table td ol {
+  margin-block-start: 0 !important;
+  margin-block-end: 0 !important;
+  padding-inline-start: var(--size-4-4, 16px) !important;
+}
+
+.ptm-table td li {
+  /* 只清上下，保留横向缩进（序号该在哪就在哪） */
+  margin-block-start: 0 !important;
+  margin-block-end: 0 !important;
+  padding-block-start: 0 !important;
+  padding-block-end: 0 !important;
+}
+
+/* 条目之间留一点空，让「一条 / 下一条」看得更清楚。
+   用 li + li 而不是 li:not(:last-child)，首条顶部就不会多出空白。
+   只加块间 margin，主动换行的续行与自动折行都不受影响。
+   需要调整时写 CSS 片段：.ptm-table { --ptm-list-gap: 8px; } */
+.ptm-table td li + li {
+  margin-block-start: var(--ptm-list-gap, 5px) !important;
+}
+
+/* 松散列表：项之间有空行时 markdown 会给每项套 <p>，
+   那个 <p> 的上下留白叠起来就是「行距特别大」。压掉。 */
+.ptm-table td li > p {
+  margin: 0 !important;
+}
+
+/* 嵌套列表别再额外撑高 */
+.ptm-table td li > ul,
+.ptm-table td li > ol {
+  margin-block-start: 0 !important;
+  margin-block-end: 0 !important;
+}
+
+/* 序号颜色与编辑态统一，否则一个淡一个深 */
+.ptm-table td ul > li::marker,
+.ptm-table td ol > li::marker {
+  color: var(--list-marker-color, var(--text-faint));
+}
+
+/* 主题常给渲染态的 li / p 一个比 td 更大的 line-height（1.7~1.8 常见），
+   于是「带列表的格子」看起来行距明显偏大。
+   让它们继承 td 的计算行高，编辑态与渲染态一致、不跳。 */
+.ptm-table td li,
+.ptm-table td p,
+.ptm-table td .table-cell-wrapper,
+.ptm-table td .ptm-line,
+.ptm-table td .ptm-ln {
+  line-height: inherit !important;
+}
+
+/* 列表外的普通行、以及格内每一行都保持块级，才不会把多处主动换行挤成一段 */
+.ptm-table td .ptm-line,
+.ptm-table td .ptm-ln {
+  display: block;
+}
+
+/* ★ 区分「主动换行」与「自动折行」—— 独立实现，不依赖 counter、不做绝对定位：
+     ① 序号仍由浏览器按原生 marker 绘制，列表的横向 padding 就是序号占位；
+     ② li 自己不留横向 padding；
+     ③ 行块向左拉到列表左边缘（负 margin），再用 text-indent 把块的第一行推回正文位置。
+   于是：
+     · 首行与主动换行的续行都从正文位置开始 → 两者左对齐；
+     · 一行太长被挤下去的软折行落在行块左边缘 → 顶格，不再跟着上一行文字走。
+   负 margin 与 text-indent 等量抵消，行块右边缘不变，不会撑破单元格。 */
+.ptm-table td ol.ptm-ln-list,
+.ptm-table td ul.ptm-ln-list {
+  /* 序号占位宽度，同时作为续行缩进量的唯一来源 */
+  padding-inline-start: var(--ptm-cont-indent, 1.6em) !important;
+  /* 不加 !important：嵌套层级缩进由列表元素的内联 margin 提供 */
+  margin-inline-start: 0;
+}
+
+.ptm-table td ol.ptm-ln-list > li,
+.ptm-table td ul.ptm-ln-list > li {
+  margin-inline-start: 0 !important;
+  padding-inline-start: 0 !important;
+}
+
+.ptm-table td ol.ptm-ln-list > li > .ptm-ln,
+.ptm-table td ul.ptm-ln-list > li > .ptm-ln {
+  display: block;
+  margin-inline-start: calc(-1 * var(--ptm-cont-indent, 1.6em));
+  text-indent: var(--ptm-cont-indent, 1.6em);
+}
+
+/* ---------- 功能 2：横向滚动 ---------- */
+/* 把表格外面那层容器交给浏览器当滚动框：滚动条由它自己画，
+   层级天然正确、不需要每帧测量、滚动帧里零开销。 */
+.ptm-nscroll {
+  /* !important 是必须的：主题和 Obsidian 自己会在这些容器上写 overflow。 */
+  overflow-x: auto !important;
+  /* 纵向必须收住：overflow-x 一旦不是 visible，另一轴会被规范强制算成 auto，
+     会凭空多出一条竖向滚动条。 */
+  overflow-y: hidden !important;
+  overscroll-behavior-x: contain;
+}
+
+/* 主题通常给 table 写了 width:100%，那会让表格永远等于容器宽 ——
+   内容再挤也只是在格子里溢出，容器永远不产生滚动条（「宽表却没有横滚」的老原因）。
+   改成 auto + min-width:100%：放得下时照样铺满，只有真压不下去时才超出。
+   定过列宽的表格由内联 width 决定，不能覆盖。 */
+.ptm-nscroll table.ptm-table:not(.ptm-fixed) {
+  width: auto !important;
+  min-width: 100%;
+}
+
+.ptm-nscroll table.ptm-table.ptm-fixed {
+  min-width: 0 !important;
+}
+
+/* 阅读模式里自己套的那层包装：只负责滚动，不参与视觉 */
+.ptm-scroll {
+  display: block;
+  max-width: 100%;
+}
