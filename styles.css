@@ -1,7 +1,8 @@
 /* ===== Penge Table Minus ===== */
-/* 只做四件事：拖宽高、横向滚动、单元格内列表、标题行居中。
+/* 只做五件事：拖宽高、横向滚动、单元格内列表、标题行居中、月记表格 Ctrl+点击跳日记。
    视觉沿用 Obsidian 原生表格，强调色统一用 --interactive-accent。
-   类名全部 ptm- 前缀，与 Penge Table Plus 的 penge- 互不干扰。 */
+   类名全部 ptm- 前缀，与 Penge Table Plus 的 penge- 互不干扰。
+   日期跳转只给格子挂 ptm-datejump 标记，不改外观；确认弹窗复用 Obsidian 的 setting-item 样式。 */
 
 /* ---------- 基础 ---------- */
 .ptm-table {
@@ -280,4 +281,25 @@
 .ptm-scroll {
   display: block;
   max-width: 100%;
+}
+
+/* ---------- 功能 5：月记表格跳日记的光标与设置行 ---------- */
+/* 按住 Ctrl / Cmd 时插件给 body 挂 ptm-mod，可跳转的格子换成链接光标
+   （--cursor-link 是 Obsidian 内部链接用的变量，取不到时退回 pointer）。
+   编辑态（格子里已有 .cm-editor）同样生效；右缘 / 下缘手柄是独立元素且 z-index 更高，
+   悬停时仍是 col-resize / row-resize。 */
+.ptm-mod .ptm-table td.ptm-datejump {
+  cursor: var(--cursor-link, pointer);
+}
+
+/* 设置页里逐行编辑日期格式时的输入框与预览 */
+.ptm-fmt-input {
+  width: 220px;
+  max-width: 100%;
+}
+
+.ptm-fmt-preview {
+  margin-block-start: 4px;
+  font-size: var(--font-ui-smaller, 0.85em);
+  color: var(--text-muted);
 }

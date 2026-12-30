@@ -1,28 +1,31 @@
 /**
  * Penge Table Minus — Penge Table Plus 的极简版本。
  *
- * 只做四件事：
+ * 只做五件事：
  *   1. 长按单元格的水平线 / 竖直线拖动，改行高 / 列宽，数据仍写进笔记属性的 penge-table；
  *   2. 表格比可视区宽时出现横向滚动条，鼠标左右倾斜滚轮即可横向滚动；
  *   3. 单元格内的有序列表 / 无序列表按真实列表排版，含条目间距；
- *   4. 标题行默认居中，并沿用笔记里已记录的表头对齐。
+ *   4. 标题行默认居中，并沿用笔记里已记录的表头对齐；
+ *   5. 月记表格（文件名 202612 这类）里 Ctrl+点击单元格，跳到那一格的日记；
+ *      日记不存在时按 Dust Calendar 的样子弹确认框，确认后建好并打开。
  *
- * 没有命令、没有设置页、没有菜单、没有合并单元格、没有代码块 / 图片渲染、
+ * 没有命令、没有菜单、没有合并单元格、没有代码块 / 图片渲染、
  * 没有置顶、没有排序、没有诊断。类名统一 ptm- 前缀，与主插件互不干扰。
+ * 设置页只有三个控件（日期跳转开关、创建前不再询问、日期锚点格式）。
  *
  * ★ 数据兼容：元数据格式与主插件完全一致（同一段位顺序、同一张表键算法），
  *   所以两个插件可以读同一份 penge-table；本插件写回时会原样保留合并 / 排序段，
  *   不会破坏主插件记录的数据。
  */
 
-const { Plugin, MarkdownView } = require('obsidian');
+const { Plugin, MarkdownView, PluginSettingTab, Setting, Modal } = require('obsidian');
 
 /* ============================ 常量 ============================ */
 
 const FM_KEY = 'penge-table';
 const META_FORMAT_VERSION = 1;
 
-/** 长按多久才进入拖动（毫秒）。无设置页，固定值。 */
+/** 长按多久才进入拖动（毫秒）。固定值，不进设置页。 */
 const HOLD_DELAY = 500;
 /** 蓄力期间允许的手抖幅度（px），超过就当作误触取消。 */
 const HOLD_TOL = 6;
@@ -44,6 +47,29 @@ const COL_RZ = 'ptm-col-resizer';
 const ROW_RZ = 'ptm-row-resizer';
 const COL_GUIDE = 'ptm-col-guide';
 const ROW_GUIDE = 'ptm-row-guide';
+const DATE_CLASS = 'ptm-datejump';
+const DATE_ATTR = 'data-ptm-date';
+/** 按住 Ctrl / Cmd 时挂在 body 上的类：配合 CSS 把可跳转格子的光标换成链接光标。 */
+const MOD_CLASS = 'ptm-mod';
+
+/** 设置页：两个开关 + 日期锚点格式逐行编辑区（每行一个输入框，带删除 / 添加 / 恢复默认 / 预览）。 */
+const DEFAULT_ANCHOR_FORMATS = [
+  'yyyy-m-d',
+  'yyyy.m.d',
+  'yyyy/m/d',
+  'yyyy年m月d日',
+  'm-d',
+  'm.d',
+  'm/d',
+  'm月d日',
+  'd',
+  'd日',
+];
+const DEFAULT_SETTINGS = {
+  dateJump: true,
+  dateJumpNoAsk: false,
+  anchorFormats: DEFAULT_ANCHOR_FORMATS.join('\n'),
+};
 
 /* ============================ 小工具 ============================ */
 
@@ -86,6 +112,174 @@ function trimNulls(arr) {
   let n = arr.length;
   while (n && arr[n - 1] === null) n--;
   return arr.slice(0, n);
+}
+
+/* ============================ 日期跳转工具 ============================ */
+
+/** 表头文字 → 星期几（1=一 … 7=日）。认不出来返回 0（该列不参与推算）。 */
+function weekdayOfHeader(text) {
+  let s = String(text == null ? '' : text).replace(/\s+/g, '');
+  if (!s) return 0;
+  s = s.replace(/^(周|星期|礼拜)/, '');
+  const zh = '一二三四五六';
+  if (s.length === 1) {
+    if (zh.indexOf(s) >= 0) return zh.indexOf(s) + 1;
+    if (s === '日' || s === '天' || s === '7') return 7;
+    if (/^[1-6]$/.test(s)) return Number(s);
+  }
+  const en = { mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7 };
+  return en[s.toLowerCase().slice(0, 3)] || 0;
+}
+
+const ANCHOR_TOKENS = ['yyyy', 'yy', 'mm', 'm', 'dd', 'd'];
+
+/** 记号不能与同字母连写：yyyyy / ddd / mmm 整体按字面处理，避免把 yyyy 误切开。 */
+function matchAnchorToken(s, i) {
+  for (const tok of ANCHOR_TOKENS) {
+    if (!s.startsWith(tok, i)) continue;
+    const c = tok.charAt(tok.length - 1);
+    if (s.charAt(i + tok.length) === c || (i > 0 && s.charAt(i - 1) === c)) continue;
+    return tok;
+  }
+  return null;
+}
+
+/** 把一行格式拆成记号段与字面段。整行忽略空格；[…] 内强制字面。 */
+function tokenizeAnchorFormat(line) {
+  const s = String(line == null ? '' : line).replace(/\s+/g, '');
+  if (!s || s.charAt(0) === '#') return [];
+  const out = [];
+  for (let i = 0; i < s.length; ) {
+    if (s.charAt(i) === '[') {
+      const end = s.indexOf(']', i + 1);
+      if (end > i) {
+        out.push({ lit: s.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+    const tok = matchAnchorToken(s, i);
+    if (tok) {
+      out.push({
+        tok,
+        part: tok === 'yyyy' ? 'y' : tok === 'yy' ? 'yy' : (tok === 'mm' || tok === 'm') ? 'm' : 'd',
+      });
+      i += tok.length;
+    } else {
+      out.push({ lit: s.charAt(i) });
+      i++;
+    }
+  }
+  return out;
+}
+
+/** 把一行格式串编译成正则（记号同 tokenizeAnchorFormat）。 */
+function compileAnchorFormat(line) {
+  const items = tokenizeAnchorFormat(line);
+  if (!items.length) return null;
+  const parts = [];
+  let re = '^';
+  for (const it of items) {
+    if (it.lit !== undefined) {
+      re += it.lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    } else {
+      re += it.part === 'y' ? '(\\d{4})' : it.part === 'yy' ? '(\\d{2})' : '(\\d{1,2})';
+      parts.push(it.part);
+    }
+  }
+  re += '$';
+  try { return { re: new RegExp(re), parts }; } catch (e) { return null; }
+}
+
+/** 设置页预览：把记号替换成示例日期（2026-12-21）的值，字面原样保留。
+ *  例：yyyyy-ddd-m → yyyyy-ddd-12；yyyy-m-d → 2026-12-21；ddD → 21D。 */
+function previewAnchorFormat(line, sample) {
+  const d = sample || { y: 2026, m: 12, d: 21 };
+  const p2 = (n) => (n < 10 ? '0' + n : String(n));
+  const items = tokenizeAnchorFormat(line);
+  const hasDate = items.some((it) => it.part === 'd' || it.part === 'm' || it.part === 'y' || it.part === 'yy');
+  let out = '';
+  for (const it of items) {
+    if (it.lit !== undefined) { out += it.lit; continue; }
+    if (it.part === 'y') out += String(d.y);
+    else if (it.part === 'yy') out += String(d.y).slice(-2);
+    else if (it.part === 'm') out += p2(d.m);
+    else out += p2(d.d);
+  }
+  return { text: out, hasDate };
+}
+
+let _fmtCacheKey = null;
+let _fmtCache = [];
+function compiledAnchorFormats(formats) {
+  const key = formats == null ? DEFAULT_SETTINGS.anchorFormats : String(formats);
+  if (key === _fmtCacheKey) return _fmtCache;
+  _fmtCacheKey = key;
+  _fmtCache = key.split(/\r?\n/).map(compileAnchorFormat).filter(Boolean);
+  return _fmtCache;
+}
+
+/** 单元格文字 → {y,m,d}。按设置里从上到下的格式依次尝试；未命中返回 null。 */
+function parseDateAnchor(text, year, month, formats) {
+  const s = String(text == null ? '' : text).replace(/\s+/g, '');
+  if (!s) return null;
+  for (const f of compiledAnchorFormats(formats)) {
+    const m = f.re.exec(s);
+    if (!m) continue;
+    let y = year, mo = month, d = NaN;
+    for (let i = 0; i < f.parts.length; i++) {
+      const val = Number(m[i + 1]);
+      if (f.parts[i] === 'y') y = val;
+      else if (f.parts[i] === 'yy') y = 2000 + val;
+      else if (f.parts[i] === 'm') mo = val;
+      else d = val;
+    }
+    if (isFinite(d)) return { y, m: mo, d };
+  }
+  return null;
+}
+
+/** {y,m,d} → UTC 毫秒；日期不存在（2 月 30 之类）返回 NaN。 */
+function dateStamp(d) {
+  const t = Date.UTC(d.y, d.m - 1, d.d);
+  const dt = new Date(t);
+  if (dt.getUTCFullYear() !== d.y || dt.getUTCMonth() !== d.m - 1 || dt.getUTCDate() !== d.d) return NaN;
+  return t;
+}
+
+function isoOfStamp(t) {
+  const dt = new Date(t);
+  const p = (n) => (n < 10 ? '0' + n : String(n));
+  return dt.getUTCFullYear() + '-' + p(dt.getUTCMonth() + 1) + '-' + p(dt.getUTCDate());
+}
+
+/** 一天（毫秒）。日期推算全部走 UTC，避开夏令时 / 本地时区偏移。 */
+const DAY_MS = 86400000;
+
+/** UTC 毫秒 → 星期几（1=一 … 7=日）。 */
+function weekdayOfStamp(t) {
+  return ((new Date(t).getUTCDay() + 6) % 7) + 1;
+}
+
+/**
+ * 按 Obsidian 核心「日记」配置里的 format 生成相对路径（不含 .md）。
+ * 只实现日期类记号：YYYY / YY / MM / M / DD / D，方括号内为原样输出（[..]）。
+ * 够覆盖 Journal/YYYY/YYYYMM/YYYYMMDD 这类写法，不引第三方日期库。
+ */
+function formatDailyDate(d, format) {
+  const p2 = (n) => (n < 10 ? '0' + n : String(n));
+  return String(format || '').replace(/\[([^\]]*)\]|YYYY|YY|MM|M|DD|D/g, (m, lit) => {
+    if (lit !== undefined) return lit;
+    switch (m) {
+      case 'YYYY': return String(d.y);
+      case 'YY': return String(d.y).slice(-2);
+      case 'MM': return p2(d.m);
+      case 'M': return String(d.m);
+      case 'DD': return p2(d.d);
+      case 'D': return String(d.d);
+      default: return m;
+    }
+  });
 }
 
 /* ============================ 元数据编解码 ============================ */
@@ -256,6 +450,7 @@ function directChildByClass(parent, cls) {
 
 class PengeTableMinus extends Plugin {
   async onload() {
+    await this.loadSettings();
     this._metaCache = new Map();
     this._lastWritten = null;
     this._savePath = '';
@@ -263,6 +458,10 @@ class PengeTableMinus extends Plugin {
     this._timers = new Set();
     this._docs = [];
     this._observer = null;
+    this._modWins = new Set();
+
+    this.addSettingTab(new PtmSettingTab(this.app, this));
+    this.bindModifierKeys();
 
     // 阅读模式 / Live Preview 都走这一个后处理器
     this.registerMarkdownPostProcessor((el) => {
@@ -276,6 +475,7 @@ class PengeTableMinus extends Plugin {
           if (table && table.classList.contains(DONE_CLASS)
             && !table.classList.contains('penge-done') && !this.mainPluginActive()) {
             this.renderCellList(el.parentElement || el);
+            try { this.markDateCells(table); } catch (e) { /* 忽略 */ }
           }
         } catch (e) { /* 忽略 */ }
         return;
@@ -303,7 +503,7 @@ class PengeTableMinus extends Plugin {
     }));
     // 新开 pop-out 时补挂
     this.registerEvent(this.app.workspace.on('layout-change', () => {
-      try { this.bindExtraDocs(); } catch (e) { /* 忽略 */ }
+      try { this.bindExtraDocs(); this.bindModifierKeys(); } catch (e) { /* 忽略 */ }
     }));
   }
 
@@ -319,6 +519,7 @@ class PengeTableMinus extends Plugin {
       this._observer = null;
     }
     this.documents().forEach((d) => {
+      try { if (d.body && d.body.classList) d.body.classList.remove(MOD_CLASS); } catch (e) { /* 忽略 */ }
       try {
         d.querySelectorAll('.' + OWN_SCROLL_CLASS).forEach((w) => {
           if (w.parentNode) w.parentNode.insertBefore(w.firstChild, w);
@@ -333,6 +534,21 @@ class PengeTableMinus extends Plugin {
 
   warn(msg, err) {
     try { console.warn('[PengeTableMinus] ' + msg, err || ''); } catch (e) { /* 忽略 */ }
+  }
+
+  /* ---------- 设置 ---------- */
+
+  async loadSettings() {
+    let data = null;
+    try { data = await this.loadData(); } catch (e) { data = null; }
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, data && typeof data === 'object' ? data : {});
+    if (typeof this.settings.dateJump !== 'boolean') this.settings.dateJump = DEFAULT_SETTINGS.dateJump;
+    if (typeof this.settings.dateJumpNoAsk !== 'boolean') this.settings.dateJumpNoAsk = DEFAULT_SETTINGS.dateJumpNoAsk;
+    if (typeof this.settings.anchorFormats !== 'string') this.settings.anchorFormats = DEFAULT_SETTINGS.anchorFormats;
+  }
+
+  async saveSettings() {
+    try { await this.saveData(this.settings); } catch (e) { this.warn('保存设置失败', e); }
   }
 
   /* ---------- 文档范围（主窗口 + pop-out） ---------- */
@@ -661,7 +877,9 @@ class PengeTableMinus extends Plugin {
        手柄若已挂上会被一起卷进 .ptm-ln 里（不再是 td 的直接子节点，
        td:has(.cm-editor) > .ptm-col-resizer 这类「直接子元素」规则随之失效）。 */
     try { this.renderCellLists(table); } catch (e) { /* 忽略 */ }
+    try { this.markDateCells(table); } catch (e) { /* 忽略 */ }
     try { this.bindResizers(table); } catch (e) { this.warn('手柄绑定失败', e); }
+    try { this.bindDateJump(table); } catch (e) { /* 忽略 */ }
     try { this.refreshScroll(table); } catch (e) { /* 忽略 */ }
   }
 
@@ -669,6 +887,18 @@ class PengeTableMinus extends Plugin {
     if (!table) return;
     try {
       table.querySelectorAll('.' + COL_RZ + ', .' + ROW_RZ).forEach((n) => n.remove());
+    } catch (e) { /* 忽略 */ }
+    try {
+      if (table.__ptmDateClick) {
+        table.removeEventListener('pointerdown', table.__ptmDateClick, true);
+        table.__ptmDateClick = null;
+      }
+    } catch (e) { /* 忽略 */ }
+    try {
+      table.querySelectorAll('.' + DATE_CLASS).forEach((td) => {
+        td.classList.remove(DATE_CLASS);
+        if (td.removeAttribute) td.removeAttribute(DATE_ATTR);
+      });
     } catch (e) { /* 忽略 */ }
     try {
       table.classList.remove(TABLE_CLASS, DONE_CLASS, FIXED_CLASS,
@@ -1359,7 +1589,521 @@ class PengeTableMinus extends Plugin {
     wrap.textContent = '';
     wrap.appendChild(frag);
   }
+
+  /* ---------- 功能 5：月记表格 Ctrl+点击跳日记 ---------- */
+
+  /** 格子纯文本：去掉首尾空白（表头与日期锚点都按它判断）。 */
+  cellText(cell) {
+    return String((cell && cell.textContent) || '').trim();
+  }
+
+  /** 当前笔记是不是月记：文件名形如 202612（年 + 两位月）。 */
+  monthOfFile(file) {
+    let base = '';
+    try {
+      if (file && file.basename) base = String(file.basename);
+      else if (file && file.path) base = String(file.path).split('/').pop().replace(/\.md$/i, '');
+    } catch (e) { base = ''; }
+    const m = /^(\d{4})(\d{2})$/.exec(base);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    if (y < 1900 || y > 2999 || mo < 1 || mo > 12) return null;
+    return { y, m: mo };
+  }
+
+  /**
+   * 给月记表格的每个 td 标上对应日期（ptm-datejump + data-ptm-date）。
+   *
+   * 规则：
+   *   · 表头 一~日 / 周X / 星期X / Mon~Sun 映射成星期几；
+   *   · 第一列（标记 / 备忘 / 周记列）从上往下扫：遇到日期锚点就把它当作「这一行的星期一」，
+   *     形如 21 / 21日 / 12-21 / 12月21日 / 2026-12-21（默认集合见设置页，可自定义增删），之后的每一行没有锚点就顺延一周（+7 天）；
+   *   · 某一行定下星期一后，按列头星期差（一=0 天、二=+1 天……日=+6 天）推算整行日期；
+   *   · 推算结果超出本笔记月份（年月与文件名不符）的格子不标记、不跳转；
+   *   · 第一行（表头）与第一列永不标记；不是月记文件、表头没有星期、开关关掉 → 清掉标记。
+   */
+  markDateCells(table) {
+    if (!table || !table.querySelectorAll) return 0;
+    table.querySelectorAll('.' + DATE_CLASS).forEach((td) => {
+      td.classList.remove(DATE_CLASS);
+      if (td.removeAttribute) td.removeAttribute(DATE_ATTR);
+    });
+    if (!this.settings || !this.settings.dateJump) return 0;
+    const mm = this.monthOfFile(this.activeFile());
+    if (!mm) return 0;
+    const hr = table.querySelector('thead tr');
+    if (!hr) return 0;
+    const weekdays = Array.from(hr.children || [])
+      .filter((c) => c && c.tagName === 'TH')
+      .map((th) => weekdayOfHeader(this.cellText(th)));
+    if (!weekdays.some((w) => w > 0)) return 0;
+
+    const hasHead = !!table.querySelector('thead');
+    let marked = 0;
+    let rowNo = -1;
+    let monday = NaN; // 当前行星期一（UTC 毫秒）
+    table.querySelectorAll('tbody tr').forEach((tr) => {
+      rowNo++;
+      // 没有 thead 的异常表格：第一行按表头处理，不参与跳转
+      if (!hasHead && rowNo === 0) return;
+      const cells = Array.from(tr.children || []).filter((c) => c && c.tagName === 'TD');
+      if (!cells.length) return;
+      // 第一列：有锚点就重置基准；没有就按上一行顺延一周
+      const d0 = parseDateAnchor(this.cellText(cells[0]), mm.y, mm.m,
+        this.settings && this.settings.anchorFormats);
+      const t0 = d0 ? dateStamp(d0) : NaN;
+      if (isFinite(t0)) monday = t0;
+      else if (isFinite(monday)) monday += 7 * DAY_MS;
+      if (!isFinite(monday)) return;
+      // 从第二列（i = 1）开始：第一列是标记 / 备忘 / 周记列，永不标记
+      for (let i = 1; i < cells.length; i++) {
+        const w = weekdays[i];
+        if (!(w > 0)) continue;
+        const t = monday + (w - 1) * DAY_MS;
+        if (!isFinite(t)) continue;
+        const dt = new Date(t);
+        // 超出本月不标记、不跳转
+        if (dt.getUTCFullYear() !== mm.y || dt.getUTCMonth() + 1 !== mm.m) continue;
+        const td = cells[i];
+        td.classList.add(DATE_CLASS);
+        if (td.setAttribute) td.setAttribute(DATE_ATTR, isoOfStamp(t));
+        marked++;
+      }
+    });
+    return marked;
+  }
+
+  /** 开关切换后，把当前所有已增强表格的日期标记重算一遍。 */
+  refreshDateJump() {
+    const on = !!(this.settings && this.settings.dateJump);
+    this.documents().forEach((d) => {
+      if (!on) {
+        try { if (d.body && d.body.classList) d.body.classList.remove(MOD_CLASS); } catch (e) { /* 忽略 */ }
+      }
+      try {
+        d.querySelectorAll('.' + TABLE_CLASS).forEach((t) => {
+          if (!t || t.tagName !== 'TABLE') return;
+          try { this.markDateCells(t); } catch (e) { /* 忽略 */ }
+        });
+      } catch (e) { /* 忽略 */ }
+    });
+  }
+
+  /**
+   * 监听 Ctrl / Cmd 按下与松开，给 body 挂 / 摘 ptm-mod，供 CSS 换光标。
+   * 主窗口 + 每个 pop-out 窗口各挂一次；窗口失焦或隐藏时强制摘掉，防 Alt-Tab 后卡住。
+   */
+  bindModifierKeys() {
+    const attach = (win) => {
+      if (!win || !win.document) return;
+      if (!this._modWins) this._modWins = new Set();
+      if (this._modWins.has(win)) return;
+      this._modWins.add(win);
+      const onKey = (ev) => {
+        try { this.updateModifierClass(win, !!(ev && (ev.ctrlKey || ev.metaKey))); } catch (e) { /* 忽略 */ }
+      };
+      const off = () => {
+        try { this.updateModifierClass(win, false); } catch (e) { /* 忽略 */ }
+      };
+      this.registerDomEvent(win.document, 'keydown', onKey, true);
+      this.registerDomEvent(win.document, 'keyup', onKey, true);
+      this.registerDomEvent(win, 'blur', off);
+      this.registerDomEvent(win.document, 'visibilitychange', () => {
+        try { if (win.document.hidden) off(); } catch (e) { /* 忽略 */ }
+      });
+    };
+    try { if (typeof window !== 'undefined') attach(window); } catch (e) { /* 忽略 */ }
+    try {
+      const ws = this.app && this.app.workspace;
+      if (ws && typeof ws.on === 'function') {
+        this.registerEvent(ws.on('window-open', (_ww, win) => attach(win)));
+      }
+      this.documents().forEach((d) => { if (d && d.defaultView) attach(d.defaultView); });
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /** 按修饰键状态给该窗口 body 挂 / 摘 ptm-mod（日期跳转关闭时不挂）。 */
+  updateModifierClass(win, on) {
+    try {
+      const body = win && win.document && win.document.body;
+      if (!body || !body.classList) return;
+      if (on && this.settings && this.settings.dateJump) body.classList.add(MOD_CLASS);
+      else body.classList.remove(MOD_CLASS);
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /**
+   * 绑在表格上的 Ctrl+点击 监听。
+   * 必须在 pointerdown 捕获阶段拦截：Live Preview 的表格格子自带 pointerdown 监听，
+   * 按下就 selectCells 并开始拖选（还会 setReadonly），等到 mousedown 再拦已经晚了 ——
+   * 切走页签再回来会留下一片多选残留。捕获阶段先 preventDefault + 停传播，
+   * 格子自己的 pointerdown 根本不会执行；pointerdown 被取消后兼容的 mousedown 也不会发。
+   */
+  bindDateJump(table) {
+    if (!table || table.__ptmDateClick) return;
+    table.__ptmDateClick = (ev) => {
+      try { this.handleDateClick(table, ev); } catch (e) { this.warn('日期跳转失败', e); }
+    };
+    table.addEventListener('pointerdown', table.__ptmDateClick, true);
+  }
+
+  handleDateClick(table, ev) {
+    if (!ev || !this.settings || !this.settings.dateJump) return false;
+    if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey) return false;
+    // 只认主键（左键 / 触控笔 / 单指）；右键、中键、多指一律不管
+    if (ev.button !== undefined && ev.button !== 0) return false;
+    if (ev.isPrimary === false) return false;
+    const t = ev.target;
+    if (!t || !t.closest) return false;
+    if (t.closest('.' + COL_RZ + ', .' + ROW_RZ)) return false;
+    const td = t.closest('td');
+    if (!td || !td.classList || !td.classList.contains(DATE_CLASS)) return false;
+    // 第一列（标记 / 备忘 / 周记列）永不跳转，即使有残留标记
+    const tr = td.parentElement;
+    if (tr && tr.children && tr.children[0] === td) return false;
+    // 格子里正在编辑（.cm-editor）时也照常跳转：监听在捕获阶段，先于编辑器拿到事件。
+    // 但格子里的链接 / 标签 / URL 交给 Obsidian 自己处理（Ctrl+点击打开链接、跳标签）。
+    if (t.closest('a, .cm-link, .cm-url, .cm-underline, .cm-hashtag')) return false;
+    const iso = td.getAttribute ? td.getAttribute(DATE_ATTR) : '';
+    if (!iso) return false;
+    if (ev.preventDefault) ev.preventDefault();
+    if (ev.stopPropagation) ev.stopPropagation();
+    if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    this.openDaily(iso);
+    return true;
+  }
+
+  /** 读 Obsidian 核心「日记」配置（folder + format）；读不到就用 Journal/YYYY/YYYYMM/YYYYMMDD。 */
+  async dailyConfig() {
+    let cfg = null;
+    try {
+      const v = this.app && this.app.vault;
+      const dir = (v && v.configDir) || '.obsidian';
+      if (v && v.adapter && typeof v.adapter.read === 'function') {
+        const raw = await v.adapter.read(dir + '/daily-notes.json');
+        if (raw) cfg = JSON.parse(raw);
+      }
+    } catch (e) { cfg = null; }
+    const folder = cfg && typeof cfg.folder === 'string' ? cfg.folder.trim() : '';
+    const format = cfg && typeof cfg.format === 'string' && cfg.format ? cfg.format : 'YYYY/YYYYMM/YYYYMMDD';
+    return { folder, format };
+  }
+
+  async dailyPathFor(d) {
+    const cfg = await this.dailyConfig();
+    let rel = formatDailyDate(d, cfg.format).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!/\.md$/i.test(rel)) rel += '.md';
+    const folder = String(cfg.folder || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    return (folder ? folder + '/' + rel : rel).replace(/\/{2,}/g, '/');
+  }
+
+  vaultItem(path) {
+    try {
+      const v = this.app && this.app.vault;
+      if (!v || typeof v.getAbstractFileByPath !== 'function') return null;
+      return v.getAbstractFileByPath(path) || null;
+    } catch (e) { return null; }
+  }
+
+  /** iso（YYYY-MM-DD）→ 日记：已存在就开新标签页；不存在先问，或按设置直接建。 */
+  async openDaily(iso) {
+    const parts = String(iso || '').split('-').map((x) => Number(x));
+    if (parts.length !== 3 || parts.some((n) => !isFinite(n) || n <= 0)) return false;
+    const d = { y: parts[0], m: parts[1], d: parts[2] };
+    if (!isFinite(dateStamp(d))) return false;
+    const path = await this.dailyPathFor(d);
+    if (!path) return false;
+    const file = this.vaultItem(path);
+    if (file) { this.openFileInTab(file); return true; }
+    if (this.settings && this.settings.dateJumpNoAsk) {
+      await this.createAndOpenDaily(path);
+      return true;
+    }
+    new DateCreateModal(this.app, {
+      path,
+      setNoAsk: async (v) => {
+        this.settings.dateJumpNoAsk = !!v;
+        await this.saveSettings();
+      },
+      confirm: () => { this.createAndOpenDaily(path); },
+    }).open();
+    return true;
+  }
+
+  /** 逐级建目录（已存在的跳过）。 */
+  async ensureFolders(path) {
+    const vault = this.app && this.app.vault;
+    if (!vault) return;
+    const parts = String(path || '').split('/');
+    parts.pop();
+    let cur = '';
+    for (const seg of parts) {
+      if (!seg) continue;
+      cur = cur ? cur + '/' + seg : seg;
+      if (this.vaultItem(cur)) continue;
+      try {
+        if (typeof vault.createFolder === 'function') await vault.createFolder(cur);
+      } catch (e) { /* 已存在 / 并发创建，忽略 */ }
+    }
+  }
+
+  async createAndOpenDaily(path) {
+    try {
+      const vault = this.app && this.app.vault;
+      if (!vault) return;
+      await this.ensureFolders(path);
+      let file = this.vaultItem(path);
+      if (!file && typeof vault.create === 'function') file = await vault.create(path, '');
+      if (file) this.openFileInTab(file);
+    } catch (e) { this.warn('创建日记失败', e); }
+  }
+
+  /**
+   * 打开日记：已经开着就切回那个页签（含其它分屏 / 弹出窗口），没开才新开标签页。
+   * 这样和 Dust Calendar 一致，不会为同一篇笔记叠出第二个重复页签。
+   */
+  openFileInTab(file) {
+    try {
+      const ws = this.app && this.app.workspace;
+      if (!ws || !file) return;
+      const path = file.path;
+      const match = (leaf) => {
+        if (!leaf) return false;
+        const v = leaf.view;
+        if (!v) return false;
+        if (v.file && v.file.path === path) return true;
+        try {
+          if (typeof v.getViewType === 'function' && v.getViewType() === 'markdown'
+            && typeof leaf.getViewState === 'function') {
+            const st = leaf.getViewState();
+            return !!(st && st.state && st.state.file === path);
+          }
+        } catch (e) { /* 忽略 */ }
+        return false;
+      };
+      let found = null;
+      if (typeof ws.iterateAllLeaves === 'function') {
+        ws.iterateAllLeaves((leaf) => { if (!found && match(leaf)) found = leaf; });
+      } else if (typeof ws.getLeavesOfType === 'function') {
+        ws.getLeavesOfType('markdown').forEach((leaf) => { if (!found && match(leaf)) found = leaf; });
+      }
+      if (found) {
+        if (typeof ws.revealLeaf === 'function') ws.revealLeaf(found);
+        if (typeof ws.setActiveLeaf === 'function') ws.setActiveLeaf(found, { focus: true });
+        return;
+      }
+      const leaf = typeof ws.getLeaf === 'function' ? ws.getLeaf('tab') : null;
+      if (leaf && typeof leaf.openFile === 'function') {
+        leaf.openFile(file);
+        if (typeof ws.revealLeaf === 'function') ws.revealLeaf(leaf);
+        return;
+      }
+      if (typeof ws.openLinkText === 'function' && path) {
+        ws.openLinkText(path, '', true);
+      }
+    } catch (e) { this.warn('打开日记失败', e); }
+  }
 }
+
+/* ============================ 设置页 ============================ */
+
+class PtmSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const root = this.containerEl;
+    if (!root) return;
+    if (typeof root.empty === 'function') root.empty();
+    else while (root.firstChild) root.removeChild(root.firstChild);
+    const plugin = this.plugin;
+
+    new Setting(root)
+      .setName('Ctrl+点击单元格跳转日期')
+      .setDesc('月记表格（文件名如 202612.md）里按表头的 一～日 与行内日期锚点推算每格日期；按住 Ctrl（macOS 为 Cmd）点击单元格打开对应日记，日记不存在时先确认再创建。')
+      .addToggle((t) => t
+        .setValue(!!(plugin.settings && plugin.settings.dateJump))
+        .onChange(async (v) => {
+          plugin.settings.dateJump = !!v;
+          await plugin.saveSettings();
+          plugin.refreshDateJump();
+        }));
+
+    new Setting(root)
+      .setName('创建日记前不再询问')
+      .setDesc('开启后，目标日记不存在时直接创建并打开，不再弹出确认框（等同 Dust Calendar 弹窗里的「下次不再提示」）。')
+      .addToggle((t) => t
+        .setValue(!!(plugin.settings && plugin.settings.dateJumpNoAsk))
+        .onChange(async (v) => {
+          plugin.settings.dateJumpNoAsk = !!v;
+          await plugin.saveSettings();
+        }));
+
+    const formatsOf = () => {
+      const raw = String(plugin.settings && plugin.settings.anchorFormats != null
+        ? plugin.settings.anchorFormats : DEFAULT_SETTINGS.anchorFormats);
+      return raw === '' ? [] : raw.split(/\r?\n/);
+    };
+    const commit = async (list) => {
+      plugin.settings.anchorFormats = list.join('\n');
+      await plugin.saveSettings();
+      plugin.refreshDateJump();
+    };
+    const previewOf = (setting, value) => {
+      const host = setting.infoEl
+        || (setting.settingEl && setting.settingEl.querySelector && setting.settingEl.querySelector('.setting-item-info'))
+        || setting.settingEl || setting.controlEl || root;
+      const doc = host.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      if (!doc) return;
+      let box = host.querySelector ? host.querySelector('.ptm-fmt-preview') : null;
+      if (!box) {
+        box = doc.createElement('div');
+        box.className = 'ptm-fmt-preview';
+        host.appendChild(box);
+      }
+      const pv = previewAnchorFormat(value);
+      box.textContent = '预览：' + (pv.text || '（空）') + (pv.hasDate ? '' : '（未包含日期记号）');
+    };
+
+    new Setting(root)
+      .setName('日期锚点格式')
+      .setDesc('第一列从上往下按行识别这些格式，命中即当作该行星期一。记号：yyyy=4 位年、yy=2 位年、mm/m=月、dd/d=日，其余字符按字面；[…] 内强制字面，# 开头为注释，忽略空格。示例：yyyy/mm/dd → 2026/12/21，ddD → 21D。顺序自上而下，先命中先用。')
+      .addButton((b) => b.setButtonText('添加格式').onClick(async () => {
+        const next = formatsOf();
+        next.push('');
+        await commit(next);
+        this.display();
+        const t = this._fmtInputs && this._fmtInputs[this._fmtInputs.length - 1];
+        if (t && t.inputEl && t.inputEl.focus) t.inputEl.focus();
+      }))
+      .addButton((b) => b.setButtonText('恢复默认').onClick(async () => {
+        await commit(DEFAULT_ANCHOR_FORMATS.slice());
+        this.display();
+      }));
+
+    const list = formatsOf();
+    this._fmtInputs = [];
+    if (!list.length) {
+      new Setting(root)
+        .setName('暂无格式')
+        .setDesc('点上方「添加格式」新建，或点「恢复默认」还原。');
+    }
+    list.forEach((fmt, idx) => {
+      const row = new Setting(root)
+        .setName('格式 ' + (idx + 1))
+        .addText((t) => {
+          if (t.inputEl && t.inputEl.addClass) t.inputEl.addClass('ptm-fmt-input');
+          if (t.setPlaceholder) t.setPlaceholder('例如 yyyy-m-d');
+          t.setValue(fmt).onChange(async (v) => {
+            const cur = formatsOf();
+            const str = String(v == null ? '' : v);
+            if (str.indexOf('\n') >= 0) {
+              cur.splice(idx, 1, ...str.split(/\r?\n/));
+              await commit(cur);
+              this.display();
+              return;
+            }
+            cur[idx] = str;
+            await commit(cur);
+            previewOf(row, str);
+          });
+          this._fmtInputs.push(t);
+        })
+        .addExtraButton((b) => b
+          .setIcon('trash')
+          .setTooltip('删除此格式')
+          .onClick(async () => {
+            const cur = formatsOf();
+            cur.splice(idx, 1);
+            await commit(cur);
+            this.display();
+          }));
+      previewOf(row, fmt);
+    });
+  }
+}
+
+/* ============================ 创建日记确认弹窗 ============================ */
+
+/**
+ * 外观与文案对齐 Dust Calendar 的「创建新笔记」弹窗：
+ * 标题 + 「是否要创建一个路径为 … 的笔记」+「下次不再提示」+ 取消 / 确定。
+ * 确定后才创建；「下次不再提示」勾上即写入本插件设置 dateJumpNoAsk。
+ */
+class DateCreateModal extends Modal {
+  constructor(app, opts) {
+    super(app);
+    this.opts = opts || {};
+    this._confirmed = false;
+  }
+
+  onOpen() {
+    const content = this.contentEl;
+    if (!content) return;
+    const doc = content.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return;
+
+    if (this.titleEl) {
+      const h = doc.createElement('h1');
+      h.textContent = '创建新笔记';
+      this.titleEl.appendChild(h);
+    }
+
+    const p = doc.createElement('p');
+    p.textContent = '是否要创建一个路径为 ' + (this.opts.path || '') + ' 的笔记';
+    content.appendChild(p);
+
+    const row = doc.createElement('div');
+    row.className = 'setting-item';
+    const info = doc.createElement('div');
+    info.className = 'setting-item-info';
+    const desc = doc.createElement('div');
+    desc.className = 'setting-item-description';
+    const cb = doc.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = false;
+    cb.addEventListener('change', () => {
+      try { if (this.opts.setNoAsk) this.opts.setNoAsk(!!cb.checked); } catch (e) { /* 忽略 */ }
+    });
+    desc.appendChild(cb);
+    desc.appendChild(doc.createTextNode('下次不再提示'));
+    info.appendChild(desc);
+    row.appendChild(info);
+
+    const ctl = doc.createElement('div');
+    ctl.className = 'setting-item-control';
+    const cancel = doc.createElement('button');
+    cancel.textContent = '取消';
+    cancel.addEventListener('click', () => this.close());
+    const ok = doc.createElement('button');
+    ok.className = 'mod-cta';
+    ok.textContent = '确定';
+    ok.addEventListener('click', () => {
+      this._confirmed = true;
+      this.close();
+    });
+    ctl.appendChild(cancel);
+    ctl.appendChild(ok);
+    row.appendChild(ctl);
+    content.appendChild(row);
+  }
+
+  onClose() {
+    try { if (this.contentEl) this.contentEl.textContent = ''; } catch (e) { /* 忽略 */ }
+    if (this._confirmed && this.opts.confirm) {
+      try { this.opts.confirm(); } catch (e) { /* 忽略 */ }
+    }
+  }
+}
+
+/** 纯函数导出，供测试直接校验日期解析 / 路径格式化。 */
+PengeTableMinus.__test = {
+  weekdayOfHeader, parseDateAnchor, dateStamp, isoOfStamp, weekdayOfStamp,
+  formatDailyDate, compileAnchorFormat, previewAnchorFormat, DEFAULT_ANCHOR_FORMATS,
+};
 
 module.exports = PengeTableMinus;
 module.exports.default = PengeTableMinus;

@@ -68,5 +68,39 @@ ok('R24 卸载时摘手柄与滚动包装', /onunload\(\)[\s\S]{0,1200}cleanTabl
 ok('R25 无 console.log 调试残留', !/console\.log\(/.test(src));
 ok('R26 无 TODO / FIXME', !/TODO|FIXME/.test(src));
 
+// 11. 日期跳转：设置开关、只响应 Ctrl/Mod+点击日期格、确认弹窗对齐 Dust Calendar
+ok('R27 日期跳转受设置开关控制', /DEFAULT_SETTINGS = \{[\s\S]{0,120}dateJump: true/.test(src) &&
+  /if \(!ev \|\| !this\.settings \|\| !this\.settings\.dateJump\) return false;/.test(src));
+ok('R28 只响应 Ctrl/Mod+点击带日期标记的 td（pointerdown 捕获阶段拦截）', /\(ev\.ctrlKey \|\| ev\.metaKey\)/.test(src) &&
+  /const td = t\.closest\('td'\);/.test(src) && /td\.classList\.contains\(DATE_CLASS\)/.test(src) &&
+  /addEventListener\('pointerdown', table\.__ptmDateClick, true\)/.test(src) &&
+  /ev\.stopImmediatePropagation\(\)/.test(src));
+ok('R29 编辑态格子照常跳转，链接 / 标签让给 Obsidian', /t\.closest\('a, \.cm-link, \.cm-url, \.cm-underline, \.cm-hashtag'\)/.test(src) &&
+  !/td\.querySelector\('\.cm-editor, \.cm-content'\)/.test(src));
+ok('R30 确认弹窗文案对齐 Dust Calendar', src.includes("'创建新笔记'") &&
+  src.includes("'是否要创建一个路径为 '") && src.includes("'下次不再提示'") &&
+  src.includes("'取消'") && src.includes("'确定'"));
+ok('R31 没开着时新开标签页打开', /ws\.getLeaf\('tab'\)/.test(src) && /leaf\.openFile\(file\)/.test(src));
+ok('R32 日记路径跟随核心日记配置', /daily-notes\.json/.test(src) && /YYYY\/YYYYMM\/YYYYMMDD/.test(src));
+ok('R33 已开着的日记复用已有页签', /iterateAllLeaves/.test(src) && /ws\.revealLeaf\(found\)/.test(src) &&
+  /ws\.setActiveLeaf\(found, \{ focus: true \}\)/.test(src));
+ok('R34 Ctrl 悬停光标：body 挂 ptm-mod + 链接光标变量', /const MOD_CLASS = 'ptm-mod'/.test(src) &&
+  /updateModifierClass\(win, /.test(src) && /cursor: var\(--cursor-link, pointer\)/.test(css) &&
+  /\.ptm-mod \.ptm-table td\.ptm-datejump/.test(css));
+ok('R35 只认主键（右键 / 多指不触发）', /ev\.button !== undefined && ev\.button !== 0/.test(src) &&
+  /ev\.isPrimary === false/.test(src));
+ok('R36 第一行 / 第一列不触发跳转', /for \(let i = 1; i < cells\.length; i\+\+\)/.test(src) &&
+  /if \(tr && tr\.children && tr\.children\[0\] === td\) return false;/.test(src) &&
+  /if \(!hasHead && rowNo === 0\) return;/.test(src));
+ok('R37 第一列纵向扫锚点、缺锚点顺延一周、超出本月不标记',
+  /let monday = NaN/.test(src) && /monday \+= 7 \* DAY_MS/.test(src) &&
+  /getUTCMonth\(\) \+ 1 !== mm\.m/.test(src) && /getUTCFullYear\(\) !== mm\.y/.test(src));
+ok('R38 日期锚点格式可配置（逐行编辑、增删、恢复默认、预览）',
+  /const DEFAULT_ANCHOR_FORMATS = \[/.test(src) &&
+  src.includes('anchorFormats: DEFAULT_ANCHOR_FORMATS.join(\'\\n\')') &&
+  /addText\(/.test(src) && /addExtraButton\(/.test(src) && /addButton\(/.test(src) &&
+  /恢复默认/.test(src) && /previewAnchorFormat/.test(src) &&
+  /this\.settings && this\.settings\.anchorFormats/.test(src));
+
 console.log(`--- 复核: ${passed} passed / ${failed} failed ---`);
 if (failed) process.exit(1);

@@ -6,22 +6,116 @@
 const path = require('node:path');
 const Module = require('node:module');
 
-const calls = { commands: 0, settingsTabs: 0, processors: [], notices: [] };
+const calls = { commands: 0, settingsTabs: 0, processors: [], notices: [], modals: [], settings: [] };
 
 class PluginStub {
-  constructor(app, manifest) { this.app = app; this.manifest = manifest; this._events = []; }
+  constructor(app, manifest) { this.app = app; this.manifest = manifest; this._events = []; this._data = null; }
   addCommand() { calls.commands++; }
-  addSettingTab() { calls.settingsTabs++; }
+  addSettingTab(tab) { calls.settingsTabs++; this._settingTab = tab; }
   registerMarkdownPostProcessor(fn) { calls.processors.push(fn); }
   registerEvent(e) { this._events.push(e); }
   registerDomEvent() {}
+  async loadData() { return this._data; }
+  async saveData(d) { this._data = JSON.parse(JSON.stringify(d)); }
 }
 class NoticeStub { constructor(m) { calls.notices.push(m); } }
+class PluginSettingTabStub {
+  constructor(app, plugin) { this.app = app; this.plugin = plugin; this.containerEl = doc.createElement('div'); }
+}
+class SettingStub {
+  constructor(containerEl) {
+    this.containerEl = containerEl;
+    this.toggle = null;
+    this.text = null;
+    this.buttons = [];
+    this.extraButtons = [];
+    this.el = doc.createElement('div');
+    this.el.className = 'setting-item';
+    this.settingEl = this.el;
+    this.controlEl = this.el;
+    if (containerEl && containerEl.appendChild) containerEl.appendChild(this.el);
+    calls.settings.push(this);
+  }
+  setName(n) { this.name = n; this.el.appendChild(doc.createTextNode(n)); return this; }
+  setDesc(d) { this.desc = d; this.el.appendChild(doc.createTextNode(d)); return this; }
+  addToggle(cb) {
+    const t = {
+      value: false,
+      _cb: null,
+      setValue(v) { this.value = v; return this; },
+      onChange(fn) { this._cb = fn; return this; },
+      change(v) { this.value = v; return this._cb ? this._cb(v) : undefined; },
+    };
+    cb(t);
+    this.toggle = t;
+    return this;
+  }
+  addText(cb) {
+    const t = {
+      value: '',
+      placeholder: '',
+      inputEl: { addClass() {}, focus() {} },
+      _cb: null,
+      setValue(v) { this.value = v; return this; },
+      setPlaceholder(p) { this.placeholder = p; return this; },
+      onChange(fn) { this._cb = fn; return this; },
+      change(v) { this.value = v; return this._cb ? this._cb(v) : undefined; },
+    };
+    cb(t);
+    this.text = t;
+    return this;
+  }
+  addButton(cb) {
+    const b = {
+      text: '',
+      _cb: null,
+      setButtonText(v) { this.text = v; return this; },
+      setTooltip() { return this; },
+      onClick(fn) { this._cb = fn; return this; },
+      click() { return this._cb ? this._cb() : undefined; },
+    };
+    cb(b);
+    this.buttons.push(b);
+    return this;
+  }
+  addExtraButton(cb) {
+    const b = {
+      icon: '',
+      tooltip: '',
+      _cb: null,
+      setIcon(v) { this.icon = v; return this; },
+      setTooltip(v) { this.tooltip = v; return this; },
+      onClick(fn) { this._cb = fn; return this; },
+      click() { return this._cb ? this._cb() : undefined; },
+    };
+    cb(b);
+    this.extraButtons.push(b);
+    return this;
+  }
+}
+class ModalStub {
+  constructor(app) { this.app = app; this._closed = false; }
+  open() {
+    if (!this.titleEl) this.titleEl = doc.createElement('div');
+    if (!this.contentEl) this.contentEl = doc.createElement('div');
+    calls.modals.push(this);
+    if (this.onOpen) this.onOpen();
+    return this;
+  }
+  close() {
+    if (this._closed) return;
+    this._closed = true;
+    if (this.onClose) this.onClose();
+  }
+}
 
 const obsidianStub = {
   Plugin: PluginStub,
   Notice: NoticeStub,
   MarkdownView: class {},
+  PluginSettingTab: PluginSettingTabStub,
+  Setting: SettingStub,
+  Modal: ModalStub,
 };
 
 const origLoad = Module._load;
@@ -238,9 +332,22 @@ function buildTable(rows, opts) {
 }
 
 /* ---------------- 应用桩 ---------------- */
-function makeApp(initialText) {
+function makeApp(initialText, opts) {
+  const o = opts || {};
   const writes = [];
-  const file = { path: 'note.md' };
+  const opened = [];
+  const revealed = [];
+  const activated = [];
+  const createdFolders = [];
+  const createdFiles = [];
+  const leaves = o.leaves || [];
+  const file = { path: o.path || 'note.md' };
+  const files = new Map();
+  files.set(file.path, file);
+  (o.existing || []).forEach((p) => {
+    if (!files.has(p)) files.set(p, { path: p, name: p.split('/').pop(), basename: p.split('/').pop().replace(/\.md$/, '') });
+  });
+  const dailyRaw = o.dailyConfig === undefined ? null : JSON.stringify(o.dailyConfig);
   let text = initialText;
   const editor = {
     getValue: () => text,
@@ -263,6 +370,11 @@ function makeApp(initialText) {
   };
   return {
     writes,
+    opened,
+    revealed,
+    activated,
+    createdFolders,
+    createdFiles,
     getText: () => text,
     setText: (t) => { text = t; },
     app: {
@@ -273,7 +385,12 @@ function makeApp(initialText) {
         containerEl: doc.body,
         onLayoutReady: (fn) => fn(),
         on: () => ({ unsubscribe() {} }),
-        iterateAllLeaves: () => {},
+        iterateAllLeaves: (cb) => { leaves.forEach((l) => cb(l)); },
+        getLeavesOfType: () => leaves,
+        getLeaf: () => ({ openFile: (f) => { opened.push(f && f.path ? f.path : f); return Promise.resolve(); } }),
+        revealLeaf: (l) => { revealed.push(l); return Promise.resolve(); },
+        setActiveLeaf: (l) => { activated.push(l); },
+        openLinkText: (p) => { opened.push(p); },
       },
       metadataCache: {
         getFileCache: () => {
@@ -285,7 +402,16 @@ function makeApp(initialText) {
         on: () => ({ unsubscribe() {} }),
       },
       vault: {
-        getAbstractFileByPath: () => file,
+        configDir: '.obsidian',
+        adapter: { read: async () => dailyRaw },
+        getAbstractFileByPath: (p) => files.get(p) || null,
+        createFolder: async (p) => { createdFolders.push(p); files.set(p, { path: p, children: [] }); },
+        create: async (p, data) => {
+          const f = { path: p, name: p.split('/').pop(), basename: p.split('/').pop().replace(/\.md$/, '') };
+          createdFiles.push(p);
+          files.set(p, f);
+          return f;
+        },
         on: () => ({ unsubscribe() {} }),
         process: async (f, fn) => { text = fn(text); },
       },
@@ -321,7 +447,7 @@ async function run() {
   await plugin.onload();
 
   ok('M1 不注册任何命令', calls.commands === 0, calls.commands);
-  ok('M2 不注册设置页', calls.settingsTabs === 0, calls.settingsTabs);
+  ok('M2 注册了一个设置页', calls.settingsTabs === 1, calls.settingsTabs);
   ok('M3 注册了表格后处理器', calls.processors.length >= 1, calls.processors.length);
 
   const table = buildTable([['1', '2'], ['3', '4']], { header: ['名称', '数量'] });
@@ -648,6 +774,441 @@ async function run() {
     !!btd1.querySelector('ul') && btd1.querySelector('ul').children.length === 2,
     btd1.querySelector('ul') && btd1.querySelector('ul').children.length);
 
+  /* ---- 功能 5：月记表格 Ctrl+点击跳日记 ---- */
+  const T = mod.__test || {};
+  ok('D1 表头星期解析', T.weekdayOfHeader('一') === 1 && T.weekdayOfHeader('日') === 7 &&
+    T.weekdayOfHeader('天') === 7 && T.weekdayOfHeader('周三') === 3 &&
+    T.weekdayOfHeader('星期天') === 7 && T.weekdayOfHeader('Mon') === 1 &&
+    T.weekdayOfHeader('Sun') === 7 && T.weekdayOfHeader('') === 0 && T.weekdayOfHeader('名称') === 0,
+    [T.weekdayOfHeader('一'), T.weekdayOfHeader('日'), T.weekdayOfHeader('周三'), T.weekdayOfHeader('Sun')]);
+  ok('D2 日期锚点解析', (() => {
+    const a = T.parseDateAnchor('28', 2026, 12);
+    const b = T.parseDateAnchor('12-28', 2026, 12);
+    const c = T.parseDateAnchor('12月28日', 2026, 12);
+    const d = T.parseDateAnchor('2026-12-28', 2026, 12);
+    const e = T.parseDateAnchor('28日', 2026, 12);
+    const f = T.parseDateAnchor('12.28', 2026, 12);
+    const g = T.parseDateAnchor('12/28', 2026, 12);
+    return a && a.y === 2026 && a.m === 12 && a.d === 28 &&
+      b && b.m === 12 && b.d === 28 && c && c.d === 28 && d && d.y === 2026 &&
+      e && e.d === 28 && f && f.d === 28 && g && g.d === 28 &&
+      T.parseDateAnchor('3. 修复', 2026, 12) === null && T.parseDateAnchor('abc', 2026, 12) === null;
+  })());
+  ok('D2b 自定义格式：yyyy/mm/dd 与 ddD',
+    (() => {
+      const custom = 'yyyy/mm/dd\nddD';
+      const a = T.parseDateAnchor('2026/12/21', 2026, 12, custom);
+      const b = T.parseDateAnchor('21D', 2026, 12, custom);
+      return a && a.y === 2026 && a.m === 12 && a.d === 21 &&
+        b && b.y === 2026 && b.m === 12 && b.d === 21 &&
+        T.parseDateAnchor('21D', 2026, 12) === null;
+    })());
+  ok('D2c 自定义格式：字面转义 [d]dd、yy 两位年、注释与空格',
+    (() => {
+      const custom = '# 注释\nyy-mm-dd\n[d]dd';
+      const a = T.parseDateAnchor('26-12-21', 2026, 12, custom);
+      const b = T.parseDateAnchor('d21', 2026, 12, custom);
+      return a && a.y === 2026 && a.m === 12 && a.d === 21 &&
+        b && b.y === 2026 && b.m === 12 && b.d === 21 &&
+        T.parseDateAnchor('2026/12/21', 2026, 12, custom) === null;
+    })());
+  ok('D2d 空格式列表不识别任何锚点',
+    T.parseDateAnchor('21', 2026, 12, '') === null &&
+    T.parseDateAnchor('12-21', 2026, 12, '   \n# 全是注释\n') === null);
+  ok('D2e 格式从上到下按序匹配', (() => {
+    const a = T.parseDateAnchor('3-4', 2026, 12, 'd-m\nm-d');
+    const b = T.parseDateAnchor('3-4', 2026, 12, 'm-d\nd-m');
+    return a && a.d === 3 && a.m === 4 && b && b.m === 3 && b.d === 4;
+  })());
+  ok('D2f 预览：同字母连写按字面，yyyyy-ddd-m → yyyyy-ddd-12',
+    T.previewAnchorFormat('yyyyy-ddd-m').text === 'yyyyy-ddd-12' &&
+    T.previewAnchorFormat('yyyy/mm/dd').text === '2026/12/21' &&
+    T.previewAnchorFormat('ddD').text === '21D' &&
+    T.previewAnchorFormat('[d]dd').text === 'd21' &&
+    T.previewAnchorFormat('abc').hasDate === false &&
+    T.previewAnchorFormat('yyyyy-ddd-m').hasDate === true,
+    T.previewAnchorFormat('yyyyy-ddd-m'));
+  ok('D3 日记路径格式化', T.formatDailyDate({ y: 2026, m: 12, d: 30 }, 'YYYY/YYYYMM/YYYYMMDD') === '2026/202612/20261230' &&
+    T.formatDailyDate({ y: 2026, m: 12, d: 30 }, 'YYYY-MM-DD') === '2026-12-30');
+
+  const monthEnv = makeApp('', {
+    path: 'Journal/2026/202612/202612.md',
+    existing: ['Journal/2026/202612/20261230.md'],
+    dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+  });
+  const monthPlugin = new Ptm(monthEnv.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await monthPlugin.onload();
+
+  const monthTable = buildTable([['28', '', '', '1. 修复', '', '', '', '']], {
+    header: ['', '一', '二', '三', '四', '五', '六', '日'],
+  });
+  doc.body.appendChild(monthTable);
+  monthPlugin.enhance(monthTable);
+  const mtds = monthTable.querySelectorAll('tbody td');
+  ok('D4 星期列按星期一推算整行，第一列不标记、超出本月的格子不标记',
+    !mtds[0].classList.contains('ptm-datejump') &&
+    mtds[0].getAttribute('data-ptm-date') === null &&
+    mtds[1].getAttribute('data-ptm-date') === '2026-12-28' &&
+    mtds[2].getAttribute('data-ptm-date') === '2026-12-29' &&
+    mtds[3].getAttribute('data-ptm-date') === '2026-12-30' &&
+    mtds[4].getAttribute('data-ptm-date') === '2026-12-31' &&
+    mtds[5].getAttribute('data-ptm-date') === null &&
+    mtds[6].getAttribute('data-ptm-date') === null &&
+    mtds[7].getAttribute('data-ptm-date') === null,
+    mtds.map((x) => x.getAttribute('data-ptm-date')));
+  ok('D5 只有本月内的星期列挂 ptm-datejump 类',
+    mtds.slice(1, 5).every((x) => x.classList.contains('ptm-datejump')) &&
+    mtds.slice(5).every((x) => !x.classList.contains('ptm-datejump')));
+  ok('D5b 表头行（第一行）不挂日期标记', (() => {
+    const ths = monthTable.querySelectorAll('th');
+    return ths.length === 8 && ths.every((th) => !th.classList.contains('ptm-datejump') && th.getAttribute('data-ptm-date') === null);
+  })());
+  ok('D5c 即使第一列有星期列头也不标记第一列', (() => {
+    const t = buildTable([['28', '', '']], { header: ['一', '二', '三'] });
+    doc.body.appendChild(t);
+    const n = monthPlugin.markDateCells(t);
+    const td = t.querySelectorAll('tbody td');
+    return n === 2 && !td[0].classList.contains('ptm-datejump') &&
+      td[1].getAttribute('data-ptm-date') === '2026-12-29' &&
+      td[2].getAttribute('data-ptm-date') === '2026-12-30';
+  })());
+
+  // Ctrl+点击第一列（标记 / 备忘 / 周记列）不跳转、不弹窗、不创建
+  const col0Modals = calls.modals.length;
+  monthTable.fire('pointerdown', { target: mtds[0], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 30));
+  ok('D5d Ctrl+点击第一列不跳转不创建',
+    monthEnv.opened.length === 0 && monthEnv.createdFiles.length === 0 && calls.modals.length === col0Modals,
+    { opened: monthEnv.opened, created: monthEnv.createdFiles });
+
+  // 第一列从上往下扫：首行 21 → 第二行没写日期顺延一周（12-28）→ 周三 = 12-30
+  const multiTable = buildTable([
+    ['21', '', '', '', '', '', '', ''],
+    ['', '', '', '1. 修复', '', '', '', ''],
+    ['', '', '', '', '', '', '', ''],
+    ['28', '', '', '', '', '', '', ''],
+  ], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+  doc.body.appendChild(multiTable);
+  monthPlugin.enhance(multiTable);
+  const mAll = multiTable.querySelectorAll('tbody td');
+  ok('D5e 首行 21 → 一~日 = 12-21~12-27',
+    mAll[1].getAttribute('data-ptm-date') === '2026-12-21' &&
+    mAll[4].getAttribute('data-ptm-date') === '2026-12-24' &&
+    mAll[7].getAttribute('data-ptm-date') === '2026-12-27',
+    mAll.slice(1, 8).map((x) => x.getAttribute('data-ptm-date')));
+  ok('D5f 第二行第一列空着 → 顺延一周，周三 = 12-30、周四 = 12-31',
+    mAll[8 + 3].getAttribute('data-ptm-date') === '2026-12-30' &&
+    mAll[8 + 4].getAttribute('data-ptm-date') === '2026-12-31',
+    mAll.slice(8, 16).map((x) => x.getAttribute('data-ptm-date')));
+  ok('D5g 顺延到跨月的格子（周五~周日 = 1/1~1/3）不标记',
+    !mAll[8 + 5].classList.contains('ptm-datejump') &&
+    !mAll[8 + 6].classList.contains('ptm-datejump') &&
+    !mAll[8 + 7].classList.contains('ptm-datejump') &&
+    mAll[8 + 5].getAttribute('data-ptm-date') === null);
+  ok('D5h 空行继续顺延到 1 月 → 整行都不标记',
+    mAll.slice(16, 24).every((x) => !x.classList.contains('ptm-datejump') && x.getAttribute('data-ptm-date') === null));
+  ok('D5i 再次出现日期锚点（28）时重置基准',
+    mAll[24 + 1].getAttribute('data-ptm-date') === '2026-12-28' &&
+    mAll[24 + 4].getAttribute('data-ptm-date') === '2026-12-31' &&
+    mAll[24 + 5].getAttribute('data-ptm-date') === null,
+    mAll.slice(24, 32).map((x) => x.getAttribute('data-ptm-date')));
+
+  // 用户场景：第二行没写日期，周三那格按顺延推算为 12-30，Ctrl+点击能跳转
+  const multiEnv = makeApp('', {
+    path: 'Journal/2026/202612/202612.md',
+    existing: ['Journal/2026/202612/20261230.md'],
+    dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+  });
+  const multiPlugin = new Ptm(multiEnv.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await multiPlugin.onload();
+  const mt = buildTable([
+    ['21', '', '', '', '', '', '', ''],
+    ['', '', '', '1. 修复', '', '', '', ''],
+  ], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+  doc.body.appendChild(mt);
+  multiPlugin.enhance(mt);
+  const mtTds = mt.querySelectorAll('tbody td');
+  mt.fire('pointerdown', { target: mtTds[8 + 3], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D5j 第二行未写日期也能顺延推算并 Ctrl+点击跳转（周三 → 12-30）',
+    mtTds[8 + 3].getAttribute('data-ptm-date') === '2026-12-30' &&
+    multiEnv.opened.includes('Journal/2026/202612/20261230.md'),
+    { iso: mtTds[8 + 3].getAttribute('data-ptm-date'), opened: multiEnv.opened });
+  // 超出本月的格子（周五 = 1/1）不跳转、不弹窗、不创建
+  const mmBefore = calls.modals.length;
+  mt.fire('pointerdown', { target: mtTds[8 + 5], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D5k 推算超出本月的格子 Ctrl+点击不触发',
+    multiEnv.opened.length === 1 && calls.modals.length === mmBefore && multiEnv.createdFiles.length === 0,
+    { opened: multiEnv.opened, modals: calls.modals.length - mmBefore });
+
+  const plainEnv = makeApp('', { path: 'note.md' });
+  const plainPlugin = new Ptm(plainEnv.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await plainPlugin.onload();
+  const plainTable = buildTable([['28', '', '', 'x', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+  doc.body.appendChild(plainTable);
+  plainPlugin.enhance(plainTable);
+  ok('D6 非月记文件不打日期标记', plainTable.querySelectorAll('.ptm-datejump').length === 0,
+    plainTable.querySelectorAll('.ptm-datejump').length);
+
+  // 不带修饰键点击不跳转
+  monthTable.fire('pointerdown', { target: mtds[3], ctrlKey: false, button: 0, isPrimary: true });
+  ok('D7 普通点击不跳转', monthEnv.opened.length === 0, monthEnv.opened);
+  // 右键 + Ctrl 不跳转（只认主键）
+  monthTable.fire('pointerdown', { target: mtds[3], ctrlKey: true, button: 2, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D7b 右键加 Ctrl 不跳转', monthEnv.opened.length === 0, monthEnv.opened);
+
+  // Ctrl+点击已存在的日记 → 新标签页打开
+  monthTable.fire('pointerdown', { target: mtds[3], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D8 Ctrl+点击打开对应日记', monthEnv.opened.includes('Journal/2026/202612/20261230.md'), monthEnv.opened);
+
+  // 目标日记已经开着 → 切回已有页签，不再新开重复页签
+  const existingLeaf = {
+    view: {
+      file: { path: 'Journal/2026/202612/20261230.md' },
+      getViewType: () => 'markdown',
+    },
+    getViewState: () => ({ state: { file: 'Journal/2026/202612/20261230.md' } }),
+  };
+  const reuseEnv = makeApp('', {
+    path: 'Journal/2026/202612/202612.md',
+    existing: ['Journal/2026/202612/20261230.md'],
+    dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+    leaves: [existingLeaf],
+  });
+  const reusePlugin = new Ptm(reuseEnv.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await reusePlugin.onload();
+  const reuseTable = buildTable([['28', '', '', '1. 修复', '', '', '', '']], {
+    header: ['', '一', '二', '三', '四', '五', '六', '日'],
+  });
+  doc.body.appendChild(reuseTable);
+  reusePlugin.enhance(reuseTable);
+  const rtds = reuseTable.querySelectorAll('tbody td');
+  reuseTable.fire('pointerdown', { target: rtds[3], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D8b 日记已打开时切回已有页签而不是新开页签',
+    reuseEnv.revealed.includes(existingLeaf) && reuseEnv.activated.includes(existingLeaf) && reuseEnv.opened.length === 0,
+    { revealed: reuseEnv.revealed.length, activated: reuseEnv.activated.length, opened: reuseEnv.opened });
+  // 没开着的日记仍新开页签
+  reuseTable.fire('pointerdown', { target: rtds[2], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D8c 日记没开着时仍走新开页签（不重复 reveal）',
+    reuseEnv.revealed.length === 1 && reuseEnv.activated.length === 1 &&
+    calls.modals[calls.modals.length - 1] && calls.modals[calls.modals.length - 1].contentEl.textContent.includes('20261229'),
+    { revealed: reuseEnv.revealed.length, activated: reuseEnv.activated.length });
+
+  // 指针阶段拦截：pointerdown 捕获监听且调用 preventDefault / stopPropagation
+  const jumpEv = { target: rtds[3], ctrlKey: true, button: 0, isPrimary: true, _pd: 0, _sp: 0, _sip: 0 };
+  jumpEv.preventDefault = () => { jumpEv._pd++; };
+  jumpEv.stopPropagation = () => { jumpEv._sp++; };
+  jumpEv.stopImmediatePropagation = () => { jumpEv._sip++; };
+  reuseTable.fire('pointerdown', jumpEv);
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D8d 在 pointerdown 捕获阶段就拦下（阻止 Obsidian 启动单元格多选）',
+    jumpEv._pd === 1 && jumpEv._sp === 1 && jumpEv._sip === 1,
+    { pd: jumpEv._pd, sp: jumpEv._sp, sip: jumpEv._sip });
+
+  // 不存在的日记 → 弹 Dust Calendar 样式的确认框
+  const modalsBefore = calls.modals.length;
+  monthTable.fire('pointerdown', { target: mtds[2], ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 20));
+  const modal = calls.modals[calls.modals.length - 1];
+  ok('D9 目标日记不存在时弹确认框', calls.modals.length === modalsBefore + 1 && !!modal);
+  ok('D10 弹窗文案与 Dust Calendar 一致',
+    !!modal &&
+    modal.titleEl.querySelector('h1').textContent === '创建新笔记' &&
+    /是否要创建一个路径为 Journal\/2026\/202612\/20261229\.md 的笔记/.test(modal.contentEl.textContent) &&
+    modal.contentEl.textContent.includes('下次不再提示'),
+    modal && modal.contentEl.textContent);
+  const mBtns = modal.contentEl.querySelectorAll('button');
+  const cancelBtn = mBtns.find((b) => b.textContent === '取消');
+  const okBtn = mBtns.find((b) => b.textContent === '确定');
+  ok('D11 弹窗有取消 / 确定按钮', !!cancelBtn && !!okBtn);
+  cancelBtn.fire('click');
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D12 取消不创建也不打开', monthEnv.createdFiles.length === 0 && !monthEnv.opened.includes('Journal/2026/202612/20261229.md'),
+    monthEnv.createdFiles);
+
+  // 再次点击并确定 → 建目录、建文件、打开
+  monthTable.fire('pointerdown', { target: mtds[2], ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 20));
+  const modal2 = calls.modals[calls.modals.length - 1];
+  const okBtn2 = modal2.contentEl.querySelectorAll('button').find((b) => b.textContent === '确定');
+  okBtn2.fire('click');
+  await new Promise((r) => setTimeout(r, 30));
+  ok('D13 确定后创建并打开日记',
+    monthEnv.createdFiles.includes('Journal/2026/202612/20261229.md') &&
+    monthEnv.opened.includes('Journal/2026/202612/20261229.md'),
+    { created: monthEnv.createdFiles, opened: monthEnv.opened });
+  ok('D14 创建前补建缺失目录', monthEnv.createdFolders.includes('Journal') &&
+    monthEnv.createdFolders.includes('Journal/2026') && monthEnv.createdFolders.includes('Journal/2026/202612'),
+    monthEnv.createdFolders);
+
+  // 勾选「下次不再提示」→ 写入设置；之后缺日记直接创建
+  monthTable.fire('pointerdown', { target: mtds[1], ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 20));
+  const modal3 = calls.modals[calls.modals.length - 1];
+  const cb = modal3.contentEl.querySelectorAll('input')[0];
+  cb.checked = true;
+  cb.fire('change');
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D15 勾选下次不再提示写入设置', monthPlugin.settings.dateJumpNoAsk === true);
+  modal3.close();
+  const modalsBefore2 = calls.modals.length;
+  monthTable.fire('pointerdown', { target: mtds[1], ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 30));
+  ok('D16 不再询问时直接创建', calls.modals.length === modalsBefore2 &&
+    monthEnv.createdFiles.includes('Journal/2026/202612/20261228.md') &&
+    monthEnv.opened.includes('Journal/2026/202612/20261228.md'),
+    { modals: calls.modals.length - modalsBefore2, created: monthEnv.createdFiles });
+
+  // 设置页开关
+  const tab = monthPlugin._settingTab;
+  calls.settings = [];
+  tab.display();
+  const pageSettings = calls.settings.filter((s) => s.containerEl === tab.containerEl);
+  ok('D17 设置页：两个开关 + 格式标题行 + 每种格式一行',
+    pageSettings.length === 3 + T.DEFAULT_ANCHOR_FORMATS.length,
+    pageSettings.length);
+  ok('D18 设置页控件名称',
+    pageSettings[0] && pageSettings[0].name === 'Ctrl+点击单元格跳转日期' &&
+    pageSettings[1] && pageSettings[1].name === '创建日记前不再询问' &&
+    pageSettings[2] && pageSettings[2].name === '日期锚点格式' &&
+    pageSettings.slice(3).every((s, i) => s.name === '格式 ' + (i + 1)),
+    pageSettings.map((s) => s.name));
+  const headerSetting = pageSettings[2];
+  const fmtRows = pageSettings.slice(3);
+  ok('D18b 有添加格式 / 恢复默认按钮，每行有输入框、删除按钮和预览',
+    headerSetting.buttons.length === 2 &&
+    headerSetting.buttons[0].text === '添加格式' &&
+    headerSetting.buttons[1].text === '恢复默认' &&
+    fmtRows.every((s, i) => s.text && s.text.value === T.DEFAULT_ANCHOR_FORMATS[i] &&
+      s.extraButtons.length === 1 && s.extraButtons[0].icon === 'trash' &&
+      s.el.querySelector('.ptm-fmt-preview')),
+    headerSetting.buttons.map((b) => b.text));
+  ok('D18c 每行预览把记号替换成示例日期 2026-12-21',
+    fmtRows[0].el.querySelector('.ptm-fmt-preview').textContent === '预览：2026-12-21' &&
+    fmtRows[4].el.querySelector('.ptm-fmt-preview').textContent === '预览：12-21' &&
+    fmtRows[6].el.querySelector('.ptm-fmt-preview').textContent === '预览：12/21' &&
+    fmtRows[8].el.querySelector('.ptm-fmt-preview').textContent === '预览：21' &&
+    fmtRows[9].el.querySelector('.ptm-fmt-preview').textContent === '预览：21日',
+    fmtRows.map((s) => s.el.querySelector('.ptm-fmt-preview').textContent));
+
+  // 关闭日期跳转 → 标记清除、点击无效
+  await pageSettings[0].toggle.change(false);
+  ok('D19 关闭开关后清除日期标记', monthPlugin.settings.dateJump === false &&
+    monthTable.querySelectorAll('.ptm-datejump').length === 0,
+    monthTable.querySelectorAll('.ptm-datejump').length);
+  const openedBefore = monthEnv.opened.length;
+  monthTable.fire('pointerdown', { target: mtds[3], ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D20 关闭开关后 Ctrl+点击不跳转', monthEnv.opened.length === openedBefore);
+
+  // 重新打开 → 标记恢复；编辑态不抢点击
+  await pageSettings[0].toggle.change(true);
+  ok('D21 重新开启后日期标记恢复（本月内 4 格）', monthTable.querySelectorAll('.ptm-datejump').length === 4,
+    monthTable.querySelectorAll('.ptm-datejump').length);
+  // 编辑态单元格里 Ctrl+点击照常跳转；格子里是链接 / 标签时让给 Obsidian
+  const editCell = doc.createElement('div');
+  editCell.className = 'cm-editor';
+  mtds[3].appendChild(editCell);
+  const openedBefore2 = monthEnv.opened.length;
+  monthTable.fire('pointerdown', { target: editCell, ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D22 编辑态单元格 Ctrl+点击照常跳转',
+    monthEnv.opened.length === openedBefore2 + 1 &&
+    monthEnv.opened[monthEnv.opened.length - 1] === 'Journal/2026/202612/20261230.md',
+    monthEnv.opened);
+  const editLink = doc.createElement('span');
+  editLink.className = 'cm-link';
+  editCell.appendChild(editLink);
+  const openedBefore3 = monthEnv.opened.length;
+  monthTable.fire('pointerdown', { target: editLink, ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D22b 编辑态格子里的链接 Ctrl+点击不抢', monthEnv.opened.length === openedBefore3);
+  const editTag = doc.createElement('span');
+  editTag.className = 'cm-hashtag';
+  editCell.appendChild(editTag);
+  monthTable.fire('pointerdown', { target: editTag, ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D22c 编辑态格子里的标签 Ctrl+点击不抢', monthEnv.opened.length === openedBefore3);
+  editTag.remove();
+  editLink.remove();
+  editCell.remove();
+  ok('D23 重复标记幂等', monthPlugin.markDateCells(monthTable) === 4);
+
+  // 按住 Ctrl / Cmd 时给 body 挂 ptm-mod，供 CSS 换光标
+  const winStub = { document: doc };
+  doc.body.classList.remove('ptm-mod');
+  monthPlugin.updateModifierClass(winStub, true);
+  ok('D24 按住 Ctrl 时 body 挂 ptm-mod', doc.body.classList.contains('ptm-mod'));
+  monthPlugin.updateModifierClass(winStub, false);
+  ok('D25 松开 Ctrl 后摘掉 ptm-mod', !doc.body.classList.contains('ptm-mod'));
+  monthPlugin.settings.dateJump = false;
+  monthPlugin.updateModifierClass(winStub, true);
+  ok('D26 日期跳转关闭时不挂 ptm-mod', !doc.body.classList.contains('ptm-mod'));
+  monthPlugin.settings.dateJump = true;
+  monthPlugin.updateModifierClass(winStub, true);
+  monthPlugin.settings.dateJump = false;
+  monthPlugin.refreshDateJump();
+  ok('D27 关闭开关时顺手摘掉残留的 ptm-mod', !doc.body.classList.contains('ptm-mod'));
+  monthPlugin.settings.dateJump = true;
+  monthPlugin.refreshDateJump();
+  const cssText = require('node:fs').readFileSync(path.resolve(__dirname, '..', 'styles.css'), 'utf8');
+  ok('D28 样式里有 Ctrl 悬停光标规则（编辑态同样生效）',
+    /\.ptm-mod \.ptm-table td\.ptm-datejump\s*\{[^}]*cursor:\s*var\(--cursor-link, pointer\)/.test(cssText));
+
+  // 逐行编辑：改格式、删除、添加、自定义生效、恢复默认
+  const refreshRows = () => {
+    calls.settings = [];
+    tab.display();
+    const all = calls.settings.filter((s) => s.containerEl === tab.containerEl);
+    return { header: all[2], rows: all.slice(3) };
+  };
+  let ui = refreshRows();
+  await ui.rows[0].text.change('yyyy/mm/dd');
+  ok('D29 单行改格式即时生效并更新预览',
+    monthPlugin.settings.anchorFormats.split('\n')[0] === 'yyyy/mm/dd' &&
+    monthPlugin._data.anchorFormats.split('\n')[0] === 'yyyy/mm/dd' &&
+    ui.rows[0].el.querySelector('.ptm-fmt-preview').textContent === '预览：2026/12/21');
+  await ui.rows[ui.rows.length - 1].extraButtons[0].click();
+  ui = refreshRows();
+  ok('D30 每行删除按钮删掉对应格式',
+    ui.rows.length === T.DEFAULT_ANCHOR_FORMATS.length - 1 &&
+    ui.rows[ui.rows.length - 1].text.value === 'd');
+  await ui.header.buttons[0].click();
+  ui = refreshRows();
+  ok('D31 添加格式按钮新增空行并提示无日期记号',
+    ui.rows.length === T.DEFAULT_ANCHOR_FORMATS.length && ui.rows[ui.rows.length - 1].text.value === '' &&
+    /未包含日期记号/.test(ui.rows[ui.rows.length - 1].el.querySelector('.ptm-fmt-preview').textContent));
+  while (ui.rows.length > 2) {
+    await ui.rows[ui.rows.length - 1].extraButtons[0].click();
+    ui = refreshRows();
+  }
+  await ui.rows[0].text.change('yyyy/mm/dd');
+  await ui.rows[1].text.change('ddD');
+  const customTable = buildTable([['21D', '', ''], ['2026/12/21', '', '']], { header: ['', '一', '二'] });
+  doc.body.appendChild(customTable);
+  monthPlugin.enhance(customTable);
+  const ctds = customTable.querySelectorAll('tbody td');
+  ok('D32 自定义格式 yyyy/mm/dd 与 ddD 在表格里生效并持久化',
+    monthPlugin.settings.anchorFormats === 'yyyy/mm/dd\nddD' &&
+    monthPlugin._data && monthPlugin._data.anchorFormats === 'yyyy/mm/dd\nddD' &&
+    ctds[1].getAttribute('data-ptm-date') === '2026-12-21' &&
+    ctds[2].getAttribute('data-ptm-date') === '2026-12-22' &&
+    ctds[4].getAttribute('data-ptm-date') === '2026-12-21' &&
+    ctds[5].getAttribute('data-ptm-date') === '2026-12-22',
+    ctds.map((x) => x.getAttribute('data-ptm-date')));
+  await ui.header.buttons[1].click();
+  ui = refreshRows();
+  ok('D33 恢复默认按钮还原全部默认格式并重算标记',
+    ui.rows.length === T.DEFAULT_ANCHOR_FORMATS.length &&
+    ui.rows[0].text.value === 'yyyy-m-d' &&
+    monthTable.querySelectorAll('.ptm-datejump').length === 4,
+    monthTable.querySelectorAll('.ptm-datejump').length);
+
   /* ---- 不接管主插件已处理的表 ---- */
   const t5 = buildTable([['x']], { header: ['h'] });
   t5.classList.add('penge-done');
@@ -668,7 +1229,14 @@ async function run() {
   const fs = require('node:fs');
   const src = fs.readFileSync(mainPath, 'utf8');
   ok('M26 无 addCommand', !src.includes('addCommand'));
-  ok('M27 无 addSettingTab / PluginSettingTab', !src.includes('addSettingTab') && !src.includes('PluginSettingTab'));
+  ok('M27 设置页用 PluginSettingTab：两个开关 + 逐行格式编辑（文本 / 删除 / 添加 / 恢复默认）',
+    src.includes('addSettingTab(new PtmSettingTab') &&
+    /class PtmSettingTab extends PluginSettingTab/.test(src) &&
+    (src.match(/addToggle\(/g) || []).length === 2 &&
+    (src.match(/addText\(/g) || []).length === 1 &&
+    (src.match(/addExtraButton\(/g) || []).length === 1 &&
+    (src.match(/addButton\(/g) || []).length === 2 &&
+    !/addTextArea|addDropdown|addSlider/.test(src));
   ok('M28 无 Menu 猴子补丁', !src.includes('Menu.prototype'));
   ok('M29 不调用 MarkdownRenderer', !src.includes('MarkdownRenderer'));
   ok('M30 不写旧插件类名 penge-', !/(classList\.(add|toggle|remove)\([^)]*'penge-)/.test(src));
