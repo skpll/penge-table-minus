@@ -576,6 +576,58 @@ async function run() {
   const taskTd = taskTable.querySelectorAll('tbody td')[0];
   ok('M24b 任务清单不转成普通列表', !taskTd.querySelector('ul, ol'), taskTd.textContent);
 
+  /* ---- 版本段 :v1 不能被当成行高 / 表头高 ---- */
+  const vt = buildTable([['a', 'b']], { header: ['vh1', 'vh2'] });
+  const vk = plugin.metaKeyOf(vt);
+  env.setText('---\npenge-table: ' + vk + ':1o,1n:v1\n---\n\nbody\n');
+  plugin._metaCache.clear();
+  doc.body.appendChild(vt);
+  plugin.enhance(vt);
+  const vtr = vt.querySelectorAll('tbody tr')[0];
+  ok('M24u 尾部 :v1 不被当成行高（只记列宽时行高保持空）', !vtr.style.height, vtr.style.height);
+  const vhh = vt.querySelector('thead tr');
+  ok('M24v 尾部 :v1 不被当成表头高', !vhh.style.height, vhh.style.height);
+
+  const vt2 = buildTable([['a', 'b']], { header: ['vh1', 'vh2'] });
+  env.setText('---\npenge-table: ' + vk + ':1o,1n:1n:v1\n---\n\nbody\n');
+  plugin._metaCache.clear();
+  doc.body.appendChild(vt2);
+  plugin.enhance(vt2);
+  const vtr2 = vt2.querySelectorAll('tbody tr')[0];
+  ok('M24w 真实行高仍照常回放', vtr2.style.height === '59px', vtr2.style.height);
+
+  /* ---- Live Preview 格子原地重建后，列表渲染要补回来 ---- */
+  const lpTable = buildTable([['1. 甲']], { header: ['h'] });
+  doc.body.appendChild(lpTable);
+  plugin.enhance(lpTable);
+  const lpWrap = lpTable.querySelectorAll('tbody td')[0].querySelector('.table-cell-wrapper');
+  // 模拟 Obsidian rerenderCell：清空格子内容，塞回原始文本节点，再只对这一格跑后处理器
+  lpWrap.textContent = '';
+  lpWrap.appendChild(doc.createTextNode('1. 甲'));
+  ok('M24x 模拟重建后列表确实没了', !lpWrap.querySelector('ol'), lpWrap.textContent);
+  calls.processors[0](lpWrap);
+  ok('M24y 按格回调后列表被重新渲染', !!lpWrap.querySelector('ol') && lpWrap.querySelector('ol').children.length === 1,
+    lpWrap.querySelector('ol') && lpWrap.querySelector('ol').children.length);
+  ok('M24z 重建补渲染幂等（不重复生成列表）', (() => {
+    calls.processors[0](lpWrap);
+    return lpWrap.querySelectorAll('ol').length === 1;
+  })(), lpWrap.querySelectorAll('ol').length);
+
+  /* ---- 阅读模式（td 直接是文本节点）：手柄必须仍是 td 的直接子节点 ---- */
+  const rmTable = buildTable([['28', '1. 发我截屏']], { header: ['h1', 'h2'] });
+  const rmTd = rmTable.querySelectorAll('tbody td')[1];
+  rmTd.textContent = '';
+  rmTd.appendChild(doc.createTextNode('1. 发我截屏'));
+  doc.body.appendChild(rmTable);
+  plugin.enhance(rmTable);
+  const rmLn = rmTd.querySelector('.ptm-ln');
+  ok('M24A 阅读模式格子里生成了列表', !!rmTd.querySelector('ol') && rmTd.querySelector('ol').children.length === 1);
+  ok('M24B 手柄不被卷进行块（仍是 td 的直接子节点）',
+    rmTd.children.some((c) => c.classList.contains('ptm-col-resizer')) &&
+    rmTd.children.some((c) => c.classList.contains('ptm-row-resizer')) &&
+    (!rmLn || rmLn.children.length === 0),
+    rmLn && rmLn.children.length);
+
   /* ---- 不接管主插件已处理的表 ---- */
   const t5 = buildTable([['x']], { header: ['h'] });
   t5.classList.add('penge-done');

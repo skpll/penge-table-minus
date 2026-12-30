@@ -96,7 +96,15 @@ function trimNulls(arr) {
  * 本插件只用 0/1/2/6，但 4/5 必须原样带回，否则会把主插件的数据抹掉。
  */
 function decodeMeta(raw) {
-  const p = String(raw || '').split(':');
+  const parts = String(raw || '').split(':');
+  /* 版本段（encodeMeta 恒定追加在尾部，形如 :v1）必须先摘掉再按段位取值。
+     尾部空字段会被 encodeMeta 裁掉，所以只记了列宽时串是「列宽:v1」——
+     版本段正好落在 p[1]（行高）的位置上，"v1" 被 parseInt(..., 36) 读成 1117，
+     整行就被撑到 1117px；有列宽 + 行高时同理落到 p[2]（表头高）。
+     只认 v1~v99：真实尺寸要在 36 进制里写成 "vN" 得是 1117px 以上，不可能是尺寸。 */
+  const last = parts.length > 1 ? parts[parts.length - 1] : '';
+  if (/^v\d+$/.test(last) && parseInt(last.slice(1), 10) <= 99) parts.pop();
+  const p = parts;
   const numList = (s) => trimNulls(String(s || '').split(',').map((x) => (x === '' ? null : un36(x, null))));
   return {
     cw: numList(p[0]),
@@ -258,6 +266,20 @@ class PengeTableMinus extends Plugin {
 
     // 阅读模式 / Live Preview 都走这一个后处理器
     this.registerMarkdownPostProcessor((el) => {
+      /* Live Preview 是按「格」调后处理器的：改过某个格子后 Obsidian 会原地重建该格的
+         .table-cell-wrapper（contentEl.empty() 后把原始节点塞回去），此时传进来的 el 是
+         格子本身、里面找不到 table；而表上还挂着 ptm-done，观察器也不会再补，列表渲染
+         就此丢失。所以遇到格子就只把这一格补渲染一次（renderCellList 本身幂等）。 */
+      if (el && el.classList && el.classList.contains('table-cell-wrapper')) {
+        try {
+          const table = el.closest && el.closest('.' + TABLE_CLASS);
+          if (table && table.classList.contains(DONE_CLASS)
+            && !table.classList.contains('penge-done') && !this.mainPluginActive()) {
+            this.renderCellList(el.parentElement || el);
+          }
+        } catch (e) { /* 忽略 */ }
+        return;
+      }
       el.querySelectorAll('table:not(.' + DONE_CLASS + ')').forEach((t) => {
         try { this.enhance(t); } catch (e) { this.warn('增强表格失败', e); }
       });
@@ -397,6 +419,13 @@ class PengeTableMinus extends Plugin {
           d.querySelectorAll('table:not(.' + DONE_CLASS + ')').forEach((t) => {
             if (t.closest && t.closest('.modal, .menu, .prompt, .suggestion-container')) return;
             try { this.enhance(t); } catch (e) { /* 忽略 */ }
+          });
+          /* 已增强的表：Live Preview 改过格子后内容会被原地重建，列表渲染要补回来。
+             renderCellLists 幂等（已处理过的格子直接返回），不会造成观察器自激。 */
+          d.querySelectorAll('table.' + TABLE_CLASS).forEach((t) => {
+            if (t.closest && t.closest('.modal, .menu, .prompt, .suggestion-container')) return;
+            if (t.classList.contains('penge-done') || this.mainPluginActive()) return;
+            try { this.renderCellLists(t); } catch (e) { /* 忽略 */ }
           });
         } catch (e) { /* 忽略 */ }
       });
@@ -628,8 +657,11 @@ class PengeTableMinus extends Plugin {
     try { this.applyHeaderAlign(table); } catch (e) { /* 忽略 */ }
     try { this.buildCols(table); } catch (e) { this.warn('列宽初始化失败', e); }
     try { this.applyRowHeights(table); } catch (e) { this.warn('行高初始化失败', e); }
-    try { this.bindResizers(table); } catch (e) { this.warn('手柄绑定失败', e); }
+    /* 先排列表再挂手柄：阅读模式下 wrap 就是 td 本身，列表渲染收尾会清空 wrap 的内容，
+       手柄若已挂上会被一起卷进 .ptm-ln 里（不再是 td 的直接子节点，
+       td:has(.cm-editor) > .ptm-col-resizer 这类「直接子元素」规则随之失效）。 */
     try { this.renderCellLists(table); } catch (e) { /* 忽略 */ }
+    try { this.bindResizers(table); } catch (e) { this.warn('手柄绑定失败', e); }
     try { this.refreshScroll(table); } catch (e) { /* 忽略 */ }
   }
 
