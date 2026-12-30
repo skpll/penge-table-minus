@@ -33,7 +33,7 @@ ok('R6 wheel 监听为 non-passive（能 preventDefault）', /addEventListener\(
 
 // 3. 列表：只处理 td，不碰 th（表头参与表格指纹）
 ok('R7 列表渲染只作用于 tbody td', /table\.querySelectorAll\('tbody td'\)/.test(src));
-ok('R8 含 ul/ol/pre/blockquote/table 的格子不动', /wrap\.querySelector\('ul, ol, pre, blockquote, table'\)/.test(src));
+ok('R8 含 ul/ol/pre/blockquote/table/hr 的格子不动', /wrap\.querySelector\('ul, ol, pre, blockquote, table, hr'\)/.test(src));
 ok('R9 编辑中的格子不碰', /\.cm-editor, \.cm-content, textarea, input/.test(src));
 
 // 4. 行距：只加块间 margin，不碰 line-height（除继承修正）
@@ -115,6 +115,11 @@ ok('R40 日期锚点 / 星期表头块支持折叠，展开状态跨重绘保留
   /summary\.addEventListener\('click'/.test(src) &&
   /\.ptm-fmt-group > summary\.ptm-fmt-summary/.test(css) &&
   /\.ptm-fmt-group\[open\]/.test(css));
+ok('R41 单元格内 --- 识别为水平分割线并打断列表',
+  /\bconst isRuleLine =/.test(src) &&
+  /hr\.className = 'ptm-hr'/.test(src) &&
+  /wrap\.querySelector\('ul, ol, pre, blockquote, table, hr'\)\)\s*return/.test(src) &&
+  /\.ptm-table td hr\.ptm-hr/.test(css));
 
 console.log(`--- 复核: ${passed} passed / ${failed} failed ---`);
 if (failed) process.exit(1);

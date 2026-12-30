@@ -702,6 +702,20 @@ async function run() {
   const taskTd = taskTable.querySelectorAll('tbody td')[0];
   ok('M24b 任务清单不转成普通列表', !taskTd.querySelector('ul, ol'), taskTd.textContent);
 
+  /* ---- 单元格内 --- 识别为水平分割线 ---- */
+  const ruleTable = buildTable([[ ['- 甲', '---', '- 乙', '- - -', '***', '___'] ]], { header: ['分隔'] });
+  doc.body.appendChild(ruleTable);
+  plugin.enhance(ruleTable);
+  const ruleTd = ruleTable.querySelectorAll('tbody td')[0];
+  const hrs = ruleTd.querySelectorAll('.ptm-hr');
+  ok('M24M 单元格内 --- / - - - / *** / ___ 识别为水平分割线，并打断列表',
+    hrs.length === 4 &&
+    ruleTd.querySelectorAll('.ptm-ln-list').length === 2 &&
+    ruleTd.querySelectorAll('.ptm-ln').length === 2,
+    { hrs: hrs.length, lists: ruleTd.querySelectorAll('.ptm-ln-list').length });
+  plugin.renderCellList(ruleTd);
+  ok('M24N 分割线渲染幂等，不重复生成', ruleTd.querySelectorAll('.ptm-hr').length === 4);
+
   /* ---- 版本段 :v1 不能被当成行高 / 表头高 ---- */
   const vt = buildTable([['a', 'b']], { header: ['vh1', 'vh2'] });
   const vk = plugin.metaKeyOf(vt);

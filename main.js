@@ -1525,9 +1525,9 @@ class PengeTableMinus extends Plugin {
     if (!wrap) return;
     // 已有列表（阅读模式下列表是 Obsidian 自己渲染的）→ 接管它，而不是绕过去
     try { this.splitExistingLists(wrap); } catch (e) { /* 忽略 */ }
-    // 已有列表 / 代码块 / 引用 / 嵌套表 → 不再自己生成。
-    // 这一条同时充当幂等判据：处理过的格子必然含 ul/ol，重复调用直接返回。
-    if (wrap.querySelector('ul, ol, pre, blockquote, table')) return;
+    // 已有列表 / 代码块 / 引用 / 嵌套表 / 分割线 → 不再自己生成。
+    // 这一条同时充当幂等判据：处理过的格子必然含 ul/ol/hr，重复调用直接返回。
+    if (wrap.querySelector('ul, ol, pre, blockquote, table, hr')) return;
 
     /* 收集参与切行的节点。阅读模式下单元格内容可能被 <p> 包着，
        这里把 <p> 当透明容器、只取它的子节点，否则一整个 <p> 会被当成一行，
@@ -1559,7 +1559,9 @@ class PengeTableMinus extends Plugin {
     /* 列表行 = 标记 + 正文，或只有标记没有正文（`2.` / `-` 这种写到一半的空条目）。
        后者若不算列表行，会被当成上一条的「续行」并缩进 1.6em —— 就是「第二行被缩进」。 */
     const isListLine = (t) => /^(\s*)(?:([-*+])|(\d+)[.)])(?:\s+\S|\s*$)/.test(t);
-    if (!texts.some(isListLine)) return;
+    /* 水平分割线：--- / - - - / *** / ___（三个及以上同字符，允许空格） */
+    const isRuleLine = (t) => /^\s*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})\s*$/.test(t);
+    if (!texts.some((t) => isListLine(t) || isRuleLine(t))) return;
     // 任务清单（- [ ] / - [x]）本插件不接管：转成普通列表会把方括号变成正文，
     // 转成勾选框又等于实现清单功能，两者都超出「极简」的范围。整格交回原生。
     if (texts.some((t) => /^\s*[-*+]\s+\[[ xX]\]/.test(t))) return;
@@ -1575,6 +1577,19 @@ class PengeTableMinus extends Plugin {
 
     for (let i = 0; i < lines.length; i++) {
       const t = texts[i];
+      /* 分割线打断当前列表，单独成块，不被并进上一条 li 当续行 */
+      if (isRuleLine(t)) {
+        const hr = doc.createElement('hr');
+        hr.className = 'ptm-hr';
+        frag.appendChild(hr);
+        list = null;
+        li = null;
+        kind = '';
+        level = 0;
+        first = 0;
+        changed = true;
+        continue;
+      }
       /* ★ 续行归属：行首不是列表标记的行，只要当前还在某一条目里，就并进这条
          条目当行块，而不是把列表切断。
          切断的后果有两个：一条内部主动换行的字会掉到列表外面（没有缩进，

@@ -252,6 +252,13 @@
   text-indent: var(--ptm-cont-indent, 1.6em);
 }
 
+/* ---------- 单元格内水平分割线（--- / *** / ___） ---------- */
+.ptm-table td hr.ptm-hr {
+  border: 0;
+  border-top: 1px solid var(--background-modifier-border);
+  margin: var(--ptm-list-gap, 5px) 0;
+}
+
 /* ---------- 功能 2：横向滚动 ---------- */
 /* 把表格外面那层容器交给浏览器当滚动框：滚动条由它自己画，
    层级天然正确、不需要每帧测量、滚动帧里零开销。 */
