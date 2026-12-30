@@ -120,6 +120,17 @@ ok('R41 单元格内 --- 识别为水平分割线并打断列表',
   /hr\.className = 'ptm-hr'/.test(src) &&
   /wrap\.querySelector\('ul, ol, pre, blockquote, table, hr'\)\)\s*return/.test(src) &&
   /\.ptm-table td hr\.ptm-hr/.test(css));
+ok('R42 右键选中文字快速链接到当日日记（查标题 / 按序号新建 / 直接建日记 / 跳转）',
+  /workspace\.on\('editor-menu'/.test(src) &&
+  /QUICK_LINK_ITEM = '快速链接到笔记'/.test(src) &&
+  /function noteHeadings/.test(src) &&
+  /function nextHeadingNumber/.test(src) &&
+  /function quickLinkText/.test(src) &&
+  /nextHeadingNumber\(content\) \+ '\. ' \+ text/.test(src) &&
+  /await this\.appendFileContent\(file, sep \+ '# ' \+ createdHeading/.test(src) &&
+  /if \(createdHeading\) await this\.jumpToHeading\(file, createdHeading\)/.test(src) &&
+  /setName\('右键选中文字快速链接到笔记'\)/.test(src) &&
+  !/openDaily\(iso\)/.test(src.slice(src.indexOf('async quickLinkSelection'))));
 
 console.log(`--- 复核: ${passed} passed / ${failed} failed ---`);
 if (failed) process.exit(1);

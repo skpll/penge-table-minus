@@ -6,7 +6,7 @@
 const path = require('node:path');
 const Module = require('node:module');
 
-const calls = { commands: 0, settingsTabs: 0, processors: [], notices: [], modals: [], settings: [] };
+const calls = { commands: 0, settingsTabs: 0, processors: [], notices: [], modals: [], settings: [], events: {} };
 
 class PluginStub {
   constructor(app, manifest) { this.app = app; this.manifest = manifest; this._events = []; this._data = null; }
@@ -277,6 +277,8 @@ const doc = {
   querySelectorAll: (sel) => (doc.body ? doc.body.querySelectorAll(sel) : []),
   addEventListener() {},
   removeEventListener() {},
+  getSelection: () => doc.__sel || null,
+  elementFromPoint: () => doc.__elAtPoint || null,
   documentElement: null,
 };
 doc.body = new El('body', doc);
@@ -341,16 +343,28 @@ function makeApp(initialText, opts) {
   const createdFolders = [];
   const createdFiles = [];
   const leaves = o.leaves || [];
-  const file = { path: o.path || 'note.md' };
+  const file = { path: o.path || 'note.md', data: initialText };
   const files = new Map();
   files.set(file.path, file);
-  (o.existing || []).forEach((p) => {
-    if (!files.has(p)) files.set(p, { path: p, name: p.split('/').pop(), basename: p.split('/').pop().replace(/\.md$/, '') });
+  (o.existing || []).forEach((item) => {
+    const p = typeof item === 'string' ? item : item.path;
+    const d = typeof item === 'string' ? '' : (item.data || '');
+    if (!files.has(p)) {
+      files.set(p, { path: p, name: p.split('/').pop(), basename: p.split('/').pop().replace(/\.md$/, ''), data: d });
+    }
   });
   const dailyRaw = o.dailyConfig === undefined ? null : JSON.stringify(o.dailyConfig);
   let text = initialText;
+  let sel = '';
+  let fromPos = { line: 0, ch: 0 };
+  let toPos = { line: 0, ch: 0 };
   const editor = {
     getValue: () => text,
+    getSelection: () => sel,
+    getCursor: (which) => (which === 'to' ? toPos : fromPos),
+    getLine: (l) => text.split('\n')[l] || '',
+    setCursor: (l, ch) => { fromPos = { line: l, ch: ch || 0 }; toPos = fromPos; },
+    scrollIntoView: () => {},
     replaceRange: (ins, from, to) => {
       const off = (pos) => text.slice(0, 0) && 0;
       void off;
@@ -375,6 +389,14 @@ function makeApp(initialText, opts) {
     activated,
     createdFolders,
     createdFiles,
+    files,
+    editor,
+    setSel: (s, f, t) => {
+      sel = String(s || '');
+      fromPos = f || { line: 0, ch: 0 };
+      toPos = t || { line: fromPos.line, ch: fromPos.ch + sel.length };
+      doc.__sel = { anchorNode: null };
+    },
     getText: () => text,
     setText: (t) => { text = t; },
     app: {
@@ -384,7 +406,10 @@ function makeApp(initialText, opts) {
         activeEditor: { editor },
         containerEl: doc.body,
         onLayoutReady: (fn) => fn(),
-        on: () => ({ unsubscribe() {} }),
+        on: (name, fn) => {
+          (calls.events[name] = calls.events[name] || []).push(fn);
+          return { unsubscribe() {} };
+        },
         iterateAllLeaves: (cb) => { leaves.forEach((l) => cb(l)); },
         getLeavesOfType: () => leaves,
         getLeaf: () => ({ openFile: (f) => { opened.push(f && f.path ? f.path : f); return Promise.resolve(); } }),
@@ -405,9 +430,17 @@ function makeApp(initialText, opts) {
         configDir: '.obsidian',
         adapter: { read: async () => dailyRaw },
         getAbstractFileByPath: (p) => files.get(p) || null,
+        read: async (f) => {
+          const rec = files.get(f && f.path);
+          return rec && rec.data != null ? String(rec.data) : '';
+        },
+        modify: async (f, d) => {
+          const rec = files.get(f && f.path);
+          if (rec) rec.data = String(d || '');
+        },
         createFolder: async (p) => { createdFolders.push(p); files.set(p, { path: p, children: [] }); },
         create: async (p, data) => {
-          const f = { path: p, name: p.split('/').pop(), basename: p.split('/').pop().replace(/\.md$/, '') };
+          const f = { path: p, name: p.split('/').pop(), basename: p.split('/').pop().replace(/\.md$/, ''), data: String(data || '') };
           createdFiles.push(p);
           files.set(p, f);
           return f;
@@ -1085,12 +1118,13 @@ async function run() {
   const pageSettings = calls.settings.filter((s) => tab.containerEl.contains(s.containerEl));
   const anchorIdx = pageSettings.findIndex((s) => s.name === '日期锚点格式');
   const weekdayIdx = pageSettings.findIndex((s) => s.name === '星期表头格式');
-  ok('D17 设置页：两个开关 + 两组格式标题行 + 每种格式一行',
-    pageSettings.length === 4 + T.DEFAULT_ANCHOR_FORMATS.length + T.DEFAULT_WEEKDAY_FORMATS.length,
+  ok('D17 设置页：三个开关 + 两组格式标题行 + 每种格式一行',
+    pageSettings.length === 5 + T.DEFAULT_ANCHOR_FORMATS.length + T.DEFAULT_WEEKDAY_FORMATS.length,
     pageSettings.length);
   ok('D18 设置页控件名称',
     pageSettings[0] && pageSettings[0].name === 'Ctrl+点击单元格跳转日期' &&
     pageSettings[1] && pageSettings[1].name === '创建日记前不再询问' &&
+    pageSettings[2] && pageSettings[2].name === '右键选中文字快速链接到笔记' &&
     pageSettings[anchorIdx] && pageSettings[anchorIdx].name === '日期锚点格式' &&
     pageSettings[weekdayIdx] && pageSettings[weekdayIdx].name === '星期表头格式' &&
     pageSettings.slice(anchorIdx + 1, weekdayIdx).every((s, i) => s.name === '格式 ' + (i + 1)) &&
@@ -1365,14 +1399,192 @@ async function run() {
   env.app.plugins = origPlugins;
   ok('M25b 主插件启用时 Minus 不处理表格', !t6.classList.contains('ptm-done'));
 
+  /* ---- 右键选中文字快速链接到当日日记 ---- */
+  const dailyPath = 'Journal/2026/202612/20261230.md';
+  const monthText = '| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n';
+  let menuHandlers = [];
+
+  const makeDailyEditor = (data) => {
+    let t = String(data || '');
+    let cursor = null;
+    return {
+      getValue: () => t,
+      replaceRange: (ins, from, to) => {
+        const off = (p) => t.split('\n').slice(0, p.line).join('\n').length + (p.line ? 1 : 0) + p.ch;
+        t = t.slice(0, off(from)) + ins + t.slice(off(to));
+      },
+      offsetToPos: (off) => {
+        const before = t.slice(0, off);
+        return { line: before.split('\n').length - 1, ch: off - (before.lastIndexOf('\n') + 1) };
+      },
+      setCursor: (l, ch) => { cursor = { line: l, ch: ch || 0 }; },
+      scrollIntoView: () => {},
+      getCursor: () => cursor,
+    };
+  };
+  const fireMenu = (sel, from, to, anchorNode, view) => {
+    const items = [];
+    const menu = {
+      addItem: (cb) => {
+        const it = {
+          title: '', icon: '', cb: null,
+          setTitle(v) { this.title = v; return this; },
+          setIcon(v) { this.icon = v; return this; },
+          onClick(fn) { this.cb = fn; return this; },
+        };
+        cb(it);
+        items.push(it);
+        return it;
+      },
+    };
+    const ed = Object.assign({}, qlEnvBridge.editor, {
+      getSelection: () => sel,
+      getCursor: (w) => (w === 'to' ? to : from),
+      getLine: (l) => qlEnvBridge.getText().split('\n')[l] || '',
+    });
+    doc.__sel = { anchorNode };
+    try { menuHandlers.forEach((h) => h(menu, ed, view || { contentEl: doc.body })); }
+    finally { doc.__sel = null; }
+    return items;
+  };
+  let qlEnvBridge = null;
+
+  const qlEnv = makeApp(monthText, {
+    path: 'Journal/2026/202612/202612.md',
+    existing: [{ path: dailyPath, data: '# 1. 未启用但对2D游戏有帮助的插件\n\n正文\n# 2. Paper2D和Spine对比\n\n对比内容\n' }],
+    dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+  });
+  qlEnvBridge = qlEnv;
+  calls.events['editor-menu'] = [];
+  const qlPlugin = new Ptm(qlEnv.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await qlPlugin.onload();
+  menuHandlers = calls.events['editor-menu'] || [];
+  ok('QL1 注册了 editor-menu 监听', menuHandlers.length >= 1);
+  const qlHeader = ['', '一', '二', '三', '四', '五', '六', '日'];
+  const qlTable = buildTable([['28', '', '', '- Paper2D和Spine对比', '', '', '', '']], { header: qlHeader });
+  doc.body.appendChild(qlTable);
+  qlPlugin.enhance(qlTable);
+  const qlTd = qlTable.querySelectorAll('tbody td')[3];
+  ok('QL2 月记表格按锚点推算出周三 2026-12-30', qlTd.getAttribute('data-ptm-date') === '2026-12-30', qlTd.getAttribute('data-ptm-date'));
+  const qlNode = doc.createTextNode('Paper2D和Spine对比');
+  qlTd.appendChild(qlNode);
+  const qlFrom = { line: 2, ch: 4 };
+  const qlTo = { line: 2, ch: 4 + 'Paper2D和Spine对比'.length };
+  const qlItems = fireMenu('Paper2D和Spine对比', qlFrom, qlTo, qlNode);
+  ok('QL3 框选文字右键出现「快速链接到笔记」', qlItems.length === 1 && qlItems[0].title === '快速链接到笔记', qlItems.map((x) => x.title));
+  const qlModalsBefore = calls.modals.length;
+  await qlItems[0].cb();
+  ok('QL4 命中已有标题：生成标题链接，不改日记、不弹窗、不跳转',
+    qlEnv.getText().includes('[[20261230# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]]') &&
+    qlEnv.files.get(dailyPath).data === '# 1. 未启用但对2D游戏有帮助的插件\n\n正文\n# 2. Paper2D和Spine对比\n\n对比内容\n' &&
+    calls.modals.length === qlModalsBefore && qlEnv.opened.length === 0,
+    { text: qlEnv.getText(), daily: qlEnv.files.get(dailyPath).data });
+
+  // 没有匹配标题 → 按最大序号 +1 新建标题、写链接、跳到该标题
+  const dailyEd2 = makeDailyEditor('# 1. 未启用但对2D游戏有帮助的插件\n\n内容\n# 3. 别的标题\n');
+  const qlEnv2 = makeApp(monthText, {
+    path: 'Journal/2026/202612/202612.md',
+    existing: [{ path: dailyPath, data: '# 1. 未启用但对2D游戏有帮助的插件\n\n内容\n# 3. 别的标题\n' }],
+    dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+    leaves: [{ view: { file: { path: dailyPath }, editor: dailyEd2 } }],
+  });
+  qlEnvBridge = qlEnv2;
+  calls.events['editor-menu'] = [];
+  const qlPlugin2 = new Ptm(qlEnv2.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await qlPlugin2.onload();
+  menuHandlers = calls.events['editor-menu'] || [];
+  const qlTable2 = buildTable([['28', '', '', '- Paper2D和Spine对比', '', '', '', '']], { header: qlHeader });
+  doc.body.appendChild(qlTable2);
+  qlPlugin2.enhance(qlTable2);
+  const qlTd2 = qlTable2.querySelectorAll('tbody td')[3];
+  const qlNode2 = doc.createTextNode('Paper2D和Spine对比');
+  qlTd2.appendChild(qlNode2);
+  const qlItems2 = fireMenu('Paper2D和Spine对比', qlFrom, qlTo, qlNode2);
+  const qlModalsBefore2 = calls.modals.length;
+  await qlItems2[0].cb();
+  const dailyAfter2 = dailyEd2.getValue();
+  ok('QL5 无匹配标题：按最大序号 +1 新建 # 4. 标题、插入链接并跳转',
+    dailyAfter2.indexOf('# 4. Paper2D和Spine对比\n') >= 0 &&
+    qlEnv2.getText().includes('[[20261230# 4. Paper2D和Spine对比\\|Paper2D和Spine对比]]') &&
+    qlEnv2.revealed.length >= 1 &&
+    dailyEd2.getCursor() && dailyEd2.getCursor().line === 5 &&
+    calls.modals.length === qlModalsBefore2,
+    { dailyAfter2, text: qlEnv2.getText(), revealed: qlEnv2.revealed.length, cursor: dailyEd2.getCursor() });
+
+  // 日记不存在 → 直接创建，不弹窗，从 # 1. 起
+  const qlEnv3 = makeApp(monthText, {
+    path: 'Journal/2026/202612/202612.md',
+    dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+  });
+  qlEnvBridge = qlEnv3;
+  calls.events['editor-menu'] = [];
+  const qlPlugin3 = new Ptm(qlEnv3.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+  await qlPlugin3.onload();
+  menuHandlers = calls.events['editor-menu'] || [];
+  const qlTable3 = buildTable([['28', '', '', '- Paper2D和Spine对比', '', '', '', '']], { header: qlHeader });
+  doc.body.appendChild(qlTable3);
+  qlPlugin3.enhance(qlTable3);
+  const qlTd3 = qlTable3.querySelectorAll('tbody td')[3];
+  const qlNode3 = doc.createTextNode('Paper2D和Spine对比');
+  qlTd3.appendChild(qlNode3);
+  const qlItems3 = fireMenu('Paper2D和Spine对比', qlFrom, qlTo, qlNode3);
+  const qlModalsBefore3 = calls.modals.length;
+  await qlItems3[0].cb();
+  ok('QL6 日记不存在：直接新建、从 # 1. 起、不弹窗',
+    qlEnv3.createdFiles.indexOf(dailyPath) >= 0 &&
+    qlEnv3.files.get(dailyPath).data === '# 1. Paper2D和Spine对比\n' &&
+    qlEnv3.getText().includes('[[20261230# 1. Paper2D和Spine对比\\|Paper2D和Spine对比]]') &&
+    calls.modals.length === qlModalsBefore3,
+    { created: qlEnv3.createdFiles, daily: qlEnv3.files.get(dailyPath) });
+
+  // 负向：非表格格 / 空选区 / 已在双链中 / 关闭开关 → 不出现菜单项
+  ok('QL7a 空选区 / 非法字符不出现菜单项',
+    fireMenu('', qlFrom, qlTo, qlNode3).length === 0 &&
+    fireMenu('a|b', qlFrom, qlTo, qlNode3).length === 0);
+  ok('QL7b 非日期格不出现菜单项',
+    fireMenu('Paper2D和Spine对比', qlFrom, qlTo, doc.createTextNode('x')).length === 0);
+  ok('QL7c 已在双链里的文字不重复套壳',
+    (() => {
+      qlEnv3.setText('| | 三 |\n| --- | --- |\n| - [[20261230\\|x]] | |\n');
+      return fireMenu('x', { line: 2, ch: 6 }, { line: 2, ch: 7 }, qlNode3).length === 0;
+    })());
+  qlPlugin3.settings.quickLink = false;
+  qlEnv3.setText(monthText);
+  ok('QL8 关闭右键快速链接开关后不出现菜单项',
+    fireMenu('Paper2D和Spine对比', qlFrom, qlTo, qlNode3).length === 0);
+  qlPlugin3.settings.quickLink = true;
+  ok('QL9 即使 Ctrl+点击跳转关闭，快速链接仍能推算日期',
+    (() => {
+      qlPlugin3.settings.dateJump = false;
+      qlPlugin3.refreshDateJump();
+      return qlTable3.querySelectorAll('tbody td')[3].getAttribute('data-ptm-date') === '2026-12-30' &&
+        !qlTable3.querySelectorAll('tbody td')[3].classList.contains('ptm-datejump') &&
+        fireMenu('Paper2D和Spine对比', qlFrom, qlTo, qlNode3).length === 1;
+    })());
+  qlPlugin3.settings.dateJump = true;
+
+  ok('QL10 纯函数：标题扫描、序号递增、链接文本与合法选区校验',
+    (() => {
+      const hs = T.noteHeadings('# 1. 甲\n正文\n## 2. 乙\n');
+      return hs.length === 2 && hs[0].text === ' 1. 甲' && hs[0].title === '1. 甲' &&
+        hs[1].level === 2 &&
+        T.nextHeadingNumber('# 1. 甲\n# 3. 乙') === 4 &&
+        T.nextHeadingNumber('无标题') === 1 &&
+        T.quickLinkText('20261230', ' 2. Paper2D和Spine对比', 'Paper2D和Spine对比') ===
+          '[[20261230# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]]' &&
+        T.validQuickLinkText('Paper2D和Spine对比') === true &&
+        T.validQuickLinkText('a|b') === false &&
+        T.validQuickLinkText('') === false;
+    })());
+
   /* ---- 静态约束 ---- */
   const fs = require('node:fs');
   const src = fs.readFileSync(mainPath, 'utf8');
   ok('M26 无 addCommand', !src.includes('addCommand'));
-  ok('M27 设置页用 PluginSettingTab：两个开关 + 逐行格式编辑（文本 / 删除 / 添加 / 恢复默认）',
+  ok('M27 设置页用 PluginSettingTab：三个开关 + 逐行格式编辑（文本 / 删除 / 添加 / 恢复默认）',
     src.includes('addSettingTab(new PtmSettingTab') &&
     /class PtmSettingTab extends PluginSettingTab/.test(src) &&
-    (src.match(/addToggle\(/g) || []).length === 2 &&
+    (src.match(/addToggle\(/g) || []).length === 3 &&
     (src.match(/addText\(/g) || []).length === 1 &&
     (src.match(/addExtraButton\(/g) || []).length === 1 &&
     (src.match(/addButton\(/g) || []).length === 2 &&

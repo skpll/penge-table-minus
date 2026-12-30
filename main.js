@@ -49,11 +49,13 @@ const COL_GUIDE = 'ptm-col-guide';
 const ROW_GUIDE = 'ptm-row-guide';
 const DATE_CLASS = 'ptm-datejump';
 const DATE_ATTR = 'data-ptm-date';
+/** 右键选中文字后的菜单项文字。 */
+const QUICK_LINK_ITEM = '快速链接到笔记';
 /** 按住 Ctrl / Cmd 时挂在 body 上的类：配合 CSS 把可跳转格子的光标换成链接光标。 */
 const MOD_CLASS = 'ptm-mod';
 
 /**
- * 设置页：两个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
+ * 设置页：三个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
  * 每组每行一个输入框，带删除 / 添加 / 恢复默认 / 预览。
  */
 const DEFAULT_ANCHOR_FORMATS = [
@@ -81,9 +83,50 @@ const DEFAULT_WEEKDAY_FORMATS = [
 const DEFAULT_SETTINGS = {
   dateJump: true,
   dateJumpNoAsk: false,
+  quickLink: true,
   anchorFormats: DEFAULT_ANCHOR_FORMATS.join('\n'),
   weekdayFormats: DEFAULT_WEEKDAY_FORMATS.join('\n'),
 };
+
+/**
+ * 找出笔记里所有 Markdown 标题行。
+ * text 保留 `#` 后的原始前导空格（例如 `# 1. 标题` → ' 1. 标题'），
+ * 这样生成的链接与用户手写风格 `[[20261230# 1. 标题|...]]` 一致；
+ * title 为去掉首尾空白的标题正文，用于包含匹配与序号扫描。
+ */
+function noteHeadings(text) {
+  const lines = String(text == null ? '' : text).split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^[ \t]{0,3}(#{1,6})([ \t]+)(.+?)[ \t]*$/.exec(lines[i]);
+    if (!m) continue;
+    out.push({ line: i, level: m[1].length, text: m[2] + m[3], title: m[3].trim() });
+  }
+  return out;
+}
+
+/** 扫描已有 `# N. ...` 标题的最大序号，返回下一个序号（没有则 1）。 */
+function nextHeadingNumber(text) {
+  let max = 0;
+  noteHeadings(text).forEach((h) => {
+    const m = /^(\d+)[.、)]/.exec(h.title);
+    if (m) max = Math.max(max, parseInt(m[1], 10));
+  });
+  return max + 1;
+}
+
+/** 可作为快速链接锚点文本 / 显示文字的选中内容：单行、非空、不含链接与表格分隔符。 */
+function validQuickLinkText(text) {
+  const s = String(text == null ? '' : text).trim();
+  if (!s || s.length > 120) return false;
+  return !/[\r\n|[\[\]#]/.test(s);
+}
+
+/** 生成表格单元格内可用的双链（竖线必须转义，否则会把 Markdown 表格拆成两列）。 */
+function quickLinkText(basename, headingAnchor, label) {
+  return '[[' + String(basename || '') + '#' + String(headingAnchor || '')
+    + '\\|' + String(label || '') + ']]';
+}
 
 /* ============================ 小工具 ============================ */
 
@@ -507,6 +550,9 @@ class PengeTableMinus extends Plugin {
 
     this.addSettingTab(new PtmSettingTab(this.app, this));
     this.bindModifierKeys();
+    this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor, view) => {
+      try { this.bindQuickLinkMenu(menu, editor, view); } catch (e) { this.warn('快速链接菜单失败', e); }
+    }));
 
     // 阅读模式 / Live Preview 都走这一个后处理器
     this.registerMarkdownPostProcessor((el) => {
@@ -589,6 +635,7 @@ class PengeTableMinus extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data && typeof data === 'object' ? data : {});
     if (typeof this.settings.dateJump !== 'boolean') this.settings.dateJump = DEFAULT_SETTINGS.dateJump;
     if (typeof this.settings.dateJumpNoAsk !== 'boolean') this.settings.dateJumpNoAsk = DEFAULT_SETTINGS.dateJumpNoAsk;
+    if (typeof this.settings.quickLink !== 'boolean') this.settings.quickLink = DEFAULT_SETTINGS.quickLink;
     if (typeof this.settings.anchorFormats !== 'string') this.settings.anchorFormats = DEFAULT_SETTINGS.anchorFormats;
     if (typeof this.settings.weekdayFormats !== 'string') this.settings.weekdayFormats = DEFAULT_SETTINGS.weekdayFormats;
   }
@@ -833,15 +880,28 @@ class PengeTableMinus extends Plugin {
 
   editorForFile(file) {
     if (!file) return null;
+    const usable = (ed) => ed && typeof ed.getValue === 'function'
+      && typeof ed.replaceRange === 'function' && typeof ed.offsetToPos === 'function';
     try {
-      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      const ws = this.app.workspace;
+      // 目标笔记可能不在当前活动页签（快速链接要写当日日记），先按路径在所有页签里找
+      if (ws && typeof ws.iterateAllLeaves === 'function') {
+        let found = null;
+        ws.iterateAllLeaves((leaf) => {
+          if (found) return;
+          const v = leaf && leaf.view;
+          if (!v || !v.file || v.file.path !== file.path) return;
+          if (usable(v.editor)) found = v.editor;
+        });
+        if (found) return found;
+      }
+      const view = ws && typeof ws.getActiveViewOfType === 'function'
+        ? ws.getActiveViewOfType(MarkdownView) : null;
       if (!view || !view.editor || !view.file) return null;
       if (view.file.path !== file.path) return null;
-      const ed = view.editor;
-      if (typeof ed.getValue !== 'function' || typeof ed.replaceRange !== 'function'
-        || typeof ed.offsetToPos !== 'function') return null;
-      return ed;
+      if (usable(view.editor)) return view.editor;
     } catch (e) { return null; }
+    return null;
   }
 
   /** 写盘：编辑器优先（内容最准、可撤销），其次 vault.process。 */
@@ -1686,11 +1746,14 @@ class PengeTableMinus extends Plugin {
    */
   markDateCells(table) {
     if (!table || !table.querySelectorAll) return 0;
-    table.querySelectorAll('.' + DATE_CLASS).forEach((td) => {
+    table.querySelectorAll('.' + DATE_CLASS + ', [' + DATE_ATTR + ']').forEach((td) => {
       td.classList.remove(DATE_CLASS);
       if (td.removeAttribute) td.removeAttribute(DATE_ATTR);
     });
-    if (!this.settings || !this.settings.dateJump) return 0;
+    const jumpOn = !!(this.settings && this.settings.dateJump);
+    const quickOn = !!(this.settings && this.settings.quickLink);
+    // 关闭 Ctrl+点击跳转时，快速链接仍需要格子的日期标记来定位当日日记
+    if (!jumpOn && !quickOn) return 0;
     const mm = this.monthOfFile(this.activeFile());
     if (!mm) return 0;
     const hr = table.querySelector('thead tr');
@@ -1727,7 +1790,7 @@ class PengeTableMinus extends Plugin {
         // 超出本月不标记、不跳转
         if (dt.getUTCFullYear() !== mm.y || dt.getUTCMonth() + 1 !== mm.m) continue;
         const td = cells[i];
-        td.classList.add(DATE_CLASS);
+        if (jumpOn) td.classList.add(DATE_CLASS);
         if (td.setAttribute) td.setAttribute(DATE_ATTR, isoOfStamp(t));
         marked++;
       }
@@ -1965,6 +2028,166 @@ class PengeTableMinus extends Plugin {
       }
     } catch (e) { this.warn('打开日记失败', e); }
   }
+
+  /**
+   * 月记表格中框选文字 → 右键「快速链接到笔记」。
+   * 目标日记由格子的 data-ptm-date 决定，与 Ctrl+点击跳转共用同一套日期推算。
+   */
+  bindQuickLinkMenu(menu, editor, view) {
+    if (!menu || !editor || !this.settings || !this.settings.quickLink) return false;
+    const sel = String(typeof editor.getSelection === 'function' ? (editor.getSelection() || '') : '').trim();
+    if (!validQuickLinkText(sel)) return false;
+    const from = typeof editor.getCursor === 'function' ? editor.getCursor('from') : null;
+    const to = typeof editor.getCursor === 'function' ? editor.getCursor('to') : null;
+    if (!from || !to || (from.line === to.line && from.ch === to.ch)) return false;
+    // 已经在双链里就不再套一层
+    if (typeof editor.getLine === 'function') {
+      const lineText = String(editor.getLine(from.line) || '');
+      const before = lineText.slice(0, from.ch);
+      const after = lineText.slice(to.ch);
+      if (before.lastIndexOf('[[') > before.lastIndexOf(']]') && after.indexOf(']]') >= 0) return false;
+    }
+    const td = this.selectedDateCell(editor, view);
+    if (!td) return false;
+    const iso = td.getAttribute ? td.getAttribute(DATE_ATTR) : '';
+    if (!iso) return false;
+    const tr = td.parentElement;
+    if (tr && tr.children && tr.children[0] === td) return false;
+    menu.addItem((item) => {
+      item.setTitle(QUICK_LINK_ITEM).setIcon('link')
+        .onClick(() => this.quickLinkSelection(editor, from, to, iso, sel));
+    });
+    return true;
+  }
+
+  /** 从 DOM 选区 / 光标坐标反查所在的 td（Live Preview 下选区在 .cm-content 内）。 */
+  selectedDateCell(editor, view) {
+    const root = (view && view.contentEl && view.contentEl.ownerDocument)
+      || (typeof document !== 'undefined' ? document : null);
+    if (!root) return null;
+    let td = null;
+    try {
+      const s = typeof root.getSelection === 'function' ? root.getSelection() : null;
+      const node = s && (s.anchorNode || s.focusNode);
+      const el = node && node.nodeType === 3 ? (node.parentElement || node.parentNode) : node;
+      if (el && el.closest) td = el.closest('td');
+    } catch (e) { /* 忽略 */ }
+    if (!td && editor && typeof editor.coordsAtPos === 'function' && typeof root.elementFromPoint === 'function') {
+      try {
+        const pos = editor.getCursor ? editor.getCursor('from') : null;
+        const c = pos ? editor.coordsAtPos(pos) : null;
+        if (c) {
+          const el = root.elementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2);
+          if (el && el.closest) td = el.closest('td');
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+    if (!td || !td.closest || !td.closest('.' + TABLE_CLASS)) return null;
+    return td;
+  }
+
+  /** 读目标笔记：已打开则优先读编辑器缓冲，避免覆盖未保存的输入。 */
+  async readFileContent(file) {
+    const ed = this.editorForFile(file);
+    if (ed) return String(ed.getValue() || '');
+    try {
+      const vault = this.app && this.app.vault;
+      if (vault && typeof vault.read === 'function') return String(await vault.read(file) || '');
+    } catch (e) { this.warn('读取目标日记失败', e); }
+    return '';
+  }
+
+  /** 追加内容到目标笔记：编辑器优先，其次 vault.modify。 */
+  async appendFileContent(file, append) {
+    if (!append) return false;
+    const ed = this.editorForFile(file);
+    if (ed) {
+      try {
+        const end = ed.offsetToPos(String(ed.getValue() || '').length);
+        ed.replaceRange(append, end, end);
+        return true;
+      } catch (e) { this.warn('编辑器追加标题失败，改用 vault.modify', e); }
+    }
+    try {
+      const vault = this.app && this.app.vault;
+      if (vault && typeof vault.modify === 'function') {
+        await vault.modify(file, String(await vault.read(file) || '') + append);
+        return true;
+      }
+    } catch (e) { this.warn('追加标题失败', e); }
+    return false;
+  }
+
+  /**
+   * 快速链接主链路：
+   *   · 当日日记有含选中文字的标题 → 直接把选中文字替换成 [[日记# 标题\|选中文字]]；
+   *   · 没有 → 按已有 # N. 标题的最大序号 +1 新建标题，插入链接，并跳到该标题；
+   *   · 当日日记不存在 → 直接创建（不弹窗），从 # 1. 开始。
+   */
+  async quickLinkSelection(editor, from, to, iso, text) {
+    if (!editor || !iso || !validQuickLinkText(text)) return null;
+    const parts = String(iso).split('-').map((x) => Number(x));
+    if (parts.length !== 3 || parts.some((n) => !isFinite(n) || n <= 0)) return null;
+    const path = await this.dailyPathFor({ y: parts[0], m: parts[1], d: parts[2] });
+    if (!path) return null;
+    const basename = path.split('/').pop().replace(/\.md$/i, '');
+    let file = this.vaultItem(path);
+    let content = '';
+    if (file) {
+      content = await this.readFileContent(file);
+    } else {
+      await this.ensureFolders(path);
+      try {
+        const vault = this.app && this.app.vault;
+        if (!vault || typeof vault.create !== 'function') return null;
+        file = await vault.create(path, '');
+      } catch (e) { this.warn('创建目标日记失败', e); return null; }
+    }
+    const headings = noteHeadings(content);
+    const needle = text.toLowerCase();
+    const hit = headings.find((h) => h.title.toLowerCase().indexOf(needle) >= 0);
+    let anchor = '';
+    let createdHeading = '';
+    if (hit) {
+      anchor = hit.text;
+    } else {
+      createdHeading = nextHeadingNumber(content) + '. ' + text;
+      anchor = ' ' + createdHeading;
+      const sep = !content ? '' : (content.endsWith('\n\n') ? '' : (content.endsWith('\n') ? '\n' : '\n\n'));
+      await this.appendFileContent(file, sep + '# ' + createdHeading + '\n');
+    }
+    const link = quickLinkText(basename, anchor, text);
+    editor.replaceRange(link, from, to);
+    if (createdHeading) await this.jumpToHeading(file, createdHeading);
+    return { link, createdHeading, path };
+  }
+
+  /** 打开目标日记并把光标移到新建标题行。 */
+  async jumpToHeading(file, headingText) {
+    if (!file) return false;
+    this.openFileInTab(file);
+    const go = () => {
+      const ed = this.editorForFile(file);
+      if (!ed || typeof ed.setCursor !== 'function') return false;
+      let line = 0;
+      try {
+        const hit = noteHeadings(String(ed.getValue() || ''))
+          .find((h) => h.title === String(headingText || '').trim());
+        if (hit) line = hit.line;
+      } catch (e) { /* 忽略 */ }
+      try {
+        ed.setCursor(line, 0);
+        if (typeof ed.scrollIntoView === 'function') {
+          ed.scrollIntoView({ from: { line, ch: 0 }, to: { line, ch: 0 } });
+        }
+      } catch (e) { /* 忽略 */ }
+      return true;
+    };
+    if (go()) return true;
+    this.later('quickjump', go, 60);
+    this.later('quickjump2', go, 250);
+    return false;
+  }
 }
 
 /* ============================ 设置页 ============================ */
@@ -2004,6 +2227,17 @@ class PtmSettingTab extends PluginSettingTab {
         .onChange(async (v) => {
           plugin.settings.dateJumpNoAsk = !!v;
           await plugin.saveSettings();
+        }));
+
+    new Setting(root)
+      .setName('右键选中文字快速链接到笔记')
+      .setDesc('月记表格中框选一段文字，右键「快速链接到笔记」：在对应日记中查找含该文字的标题，有则插入标题链接；没有则按序号新建标题并跳转。日记不存在时直接创建，不弹窗。')
+      .addToggle((t) => t
+        .setValue(!!(plugin.settings && plugin.settings.quickLink))
+        .onChange(async (v) => {
+          plugin.settings.quickLink = !!v;
+          await plugin.saveSettings();
+          plugin.refreshDateJump();
         }));
 
     /** 在设置行下方挂 / 更新预览框。 */
@@ -2225,6 +2459,7 @@ PengeTableMinus.__test = {
   weekdayOfHeader, parseDateAnchor, dateStamp, isoOfStamp, weekdayOfStamp,
   formatDailyDate, compileAnchorFormat, previewAnchorFormat, DEFAULT_ANCHOR_FORMATS,
   compileWeekdayFormat, previewWeekdayFormat, DEFAULT_WEEKDAY_FORMATS,
+  noteHeadings, nextHeadingNumber, validQuickLinkText, quickLinkText, QUICK_LINK_ITEM,
 };
 
 module.exports = PengeTableMinus;
