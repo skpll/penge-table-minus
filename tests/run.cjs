@@ -628,6 +628,26 @@ async function run() {
     (!rmLn || rmLn.children.length === 0),
     rmLn && rmLn.children.length);
 
+  /* ---- 只有标记没有正文的行（写到一半的空条目）另起一条，不做续行 ---- */
+  const bareTable = buildTable([[
+    ['1. 修复排版bug', '2.', ''],
+    ['- 甲', '-', ''],
+  ]], { header: ['有序', '无序'] });
+  doc.body.appendChild(bareTable);
+  plugin.enhance(bareTable);
+  const btd0 = bareTable.querySelectorAll('tbody td')[0];
+  const btd1 = bareTable.querySelectorAll('tbody td')[1];
+  const boli0 = btd0.querySelector('ol');
+  ok('M24C 裸标记 "2." 另起一条目（li 数 2）', !!boli0 && boli0.children.length === 2, boli0 && boli0.children.length);
+  ok('M24D 空条目文字被剥掉（不出现 "2. 2."）', !!boli0 && boli0.children[1].textContent === '', boli0 && boli0.children[1].textContent);
+  ok('M24E 尾部 <br> 不产生空行块（每条 1 个 .ptm-ln）',
+    !!boli0 && boli0.children[0].querySelectorAll('.ptm-ln').length === 1 &&
+    boli0.children[1].querySelectorAll('.ptm-ln').length === 1,
+    boli0 && [boli0.children[0].querySelectorAll('.ptm-ln').length, boli0.children[1].querySelectorAll('.ptm-ln').length]);
+  ok('M24F 无序裸标记 "-" 同样另起一条目',
+    !!btd1.querySelector('ul') && btd1.querySelector('ul').children.length === 2,
+    btd1.querySelector('ul') && btd1.querySelector('ul').children.length);
+
   /* ---- 不接管主插件已处理的表 ---- */
   const t5 = buildTable([['x']], { header: ['h'] });
   t5.classList.add('penge-done');

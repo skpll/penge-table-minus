@@ -1159,7 +1159,7 @@ class PengeTableMinus extends Plugin {
       if (!needStrip) { ln.appendChild(n); continue; }
       if (n.nodeType === 3) {
         const s = String(n.nodeValue || '');
-        const m = /^(\s*)(?:[-*+]|\d+[.)])\s+/.exec(s);
+        const m = /^(\s*)(?:[-*+]|\d+[.)])(?:\s+|$)/.exec(s);
         if (m) {
           const rest = s.slice(m[0].length);
           if (rest) ln.appendChild(doc.createTextNode(rest));
@@ -1275,8 +1275,14 @@ class PengeTableMinus extends Plugin {
       if (n.tagName === 'BR') lines.push([]);
       else lines[lines.length - 1].push(n);
     }
+    /* 末尾的 <br>（Shift+Enter 换行后直接离开格子就会留下）会多切出空行：
+       尾部连续空行不参与排版，免得格子里凭空多出空行块。 */
+    const blankLine = (ls) => ls.every((n) => n.nodeType === 3 && !String(n.nodeValue || '').trim());
+    while (lines.length > 1 && blankLine(lines[lines.length - 1])) lines.pop();
     const texts = lines.map((ls) => ls.map((n) => n.textContent || '').join(''));
-    const isListLine = (t) => /^(\s*)(?:([-*+])|(\d+)[.)])\s+\S/.test(t);
+    /* 列表行 = 标记 + 正文，或只有标记没有正文（`2.` / `-` 这种写到一半的空条目）。
+       后者若不算列表行，会被当成上一条的「续行」并缩进 1.6em —— 就是「第二行被缩进」。 */
+    const isListLine = (t) => /^(\s*)(?:([-*+])|(\d+)[.)])(?:\s+\S|\s*$)/.test(t);
     if (!texts.some(isListLine)) return;
     // 任务清单（- [ ] / - [x]）本插件不接管：转成普通列表会把方括号变成正文，
     // 转成勾选框又等于实现清单功能，两者都超出「极简」的范围。整格交回原生。
@@ -1318,7 +1324,7 @@ class PengeTableMinus extends Plugin {
         first = 0;
         continue;
       }
-      const ordered = /^\s*\d+[.)]\s+/.test(t);
+      const ordered = /^\s*\d+[.)](?:\s+|$)/.test(t);
       const lv = Math.min(3, Math.floor((/^\s*/.exec(t)[0].replace(/\t/g, '  ').length) / 2));
       const k = ordered ? 'ol' : 'ul';
       // 类型或缩进层级变了才另起列表；同类同层级始终留在同一个列表里
