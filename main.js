@@ -11,7 +11,7 @@
  *
  * 没有命令、没有菜单、没有合并单元格、没有代码块 / 图片渲染、
  * 没有置顶、没有排序、没有诊断。类名统一 ptm- 前缀，与主插件互不干扰。
- * 设置页只有三个控件（日期跳转开关、创建前不再询问、日期锚点格式）。
+ * 设置页有两个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
  *
  * ★ 数据兼容：元数据格式与主插件完全一致（同一段位顺序、同一张表键算法），
  *   所以两个插件可以读同一份 penge-table；本插件写回时会原样保留合并 / 排序段，
@@ -52,7 +52,10 @@ const DATE_ATTR = 'data-ptm-date';
 /** 按住 Ctrl / Cmd 时挂在 body 上的类：配合 CSS 把可跳转格子的光标换成链接光标。 */
 const MOD_CLASS = 'ptm-mod';
 
-/** 设置页：两个开关 + 日期锚点格式逐行编辑区（每行一个输入框，带删除 / 添加 / 恢复默认 / 预览）。 */
+/**
+ * 设置页：两个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
+ * 每组每行一个输入框，带删除 / 添加 / 恢复默认 / 预览。
+ */
 const DEFAULT_ANCHOR_FORMATS = [
   'yyyy-m-d',
   'yyyy.m.d',
@@ -65,10 +68,21 @@ const DEFAULT_ANCHOR_FORMATS = [
   'd',
   'd日',
 ];
+/** 星期表头格式：每行按「一～日」顺序给出 7 个星期值，逗号 / 空格 / | 分隔，单个值内可用 / 写别名。 */
+const DEFAULT_WEEKDAY_FORMATS = [
+  '一,二,三,四,五,六,日/天',
+  '星期一,星期二,星期三,星期四,星期五,星期六,星期日/星期天',
+  '周一,周二,周三,周四,周五,周六,周日/周天',
+  '礼拜一,礼拜二,礼拜三,礼拜四,礼拜五,礼拜六,礼拜日/礼拜天',
+  'Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday',
+  'Mon,Tue,Wed,Thu,Fri,Sat,Sun',
+  '1,2,3,4,5,6,7',
+];
 const DEFAULT_SETTINGS = {
   dateJump: true,
   dateJumpNoAsk: false,
   anchorFormats: DEFAULT_ANCHOR_FORMATS.join('\n'),
+  weekdayFormats: DEFAULT_WEEKDAY_FORMATS.join('\n'),
 };
 
 /* ============================ 小工具 ============================ */
@@ -116,19 +130,50 @@ function trimNulls(arr) {
 
 /* ============================ 日期跳转工具 ============================ */
 
-/** 表头文字 → 星期几（1=一 … 7=日）。认不出来返回 0（该列不参与推算）。 */
-function weekdayOfHeader(text) {
-  let s = String(text == null ? '' : text).replace(/\s+/g, '');
+/**
+ * 编译一行星期表头格式：按「一～日」顺序给出 7 个星期值，
+ * 列之间可用逗号 / 中文逗号 / 空格 / | / 顿号分隔，单个值内用 / 写别名。
+ * 例：一,二,三,四,五,六,日/天 → [['一'],['二'],…,['日','天']]。
+ * 不是恰好 7 项的行忽略（不报错、不参与识别）。
+ */
+function compileWeekdayFormat(line) {
+  const s = String(line == null ? '' : line).trim();
+  if (!s || s.charAt(0) === '#') return null;
+  const cols = s.split(/[,，|、\s]+/).filter(Boolean);
+  if (cols.length !== 7) return null;
+  const groups = cols.map((c) => c.split('/').map((x) => x.trim().toLowerCase()).filter(Boolean));
+  return groups.some((g) => !g.length) ? null : groups;
+}
+
+/** 设置页预览：把一行星期格式拆成 7 个位置的值；不合法时提示缺了几项。 */
+function previewWeekdayFormat(line) {
+  const groups = compileWeekdayFormat(line);
+  if (groups) return { text: groups.map((g) => g.join('/')).join(' '), ok: true, count: 7 };
+  const raw = String(line == null ? '' : line).trim();
+  const count = raw ? raw.split(/[,，|、\s]+/).filter(Boolean).length : 0;
+  return { text: raw.replace(/[,，|、\s]+/g, ' ').trim(), ok: false, count };
+}
+
+let _wdCacheKey = null;
+let _wdCache = [];
+function compiledWeekdayFormats(formats) {
+  const key = formats == null ? DEFAULT_SETTINGS.weekdayFormats : String(formats);
+  if (key === _wdCacheKey) return _wdCache;
+  _wdCacheKey = key;
+  _wdCache = key.split(/\r?\n/).map(compileWeekdayFormat).filter(Boolean);
+  return _wdCache;
+}
+
+/** 表头文字 → 星期几（1=一 … 7=日）。按设置里从上到下的格式依次尝试；认不出来返回 0（该列不参与推算）。 */
+function weekdayOfHeader(text, formats) {
+  const s = String(text == null ? '' : text).replace(/\s+/g, '').toLowerCase();
   if (!s) return 0;
-  s = s.replace(/^(周|星期|礼拜)/, '');
-  const zh = '一二三四五六';
-  if (s.length === 1) {
-    if (zh.indexOf(s) >= 0) return zh.indexOf(s) + 1;
-    if (s === '日' || s === '天' || s === '7') return 7;
-    if (/^[1-6]$/.test(s)) return Number(s);
+  for (const groups of compiledWeekdayFormats(formats)) {
+    for (let i = 0; i < 7; i++) {
+      if (groups[i].indexOf(s) >= 0) return i + 1;
+    }
   }
-  const en = { mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7 };
-  return en[s.toLowerCase().slice(0, 3)] || 0;
+  return 0;
 }
 
 const ANCHOR_TOKENS = ['yyyy', 'yy', 'mm', 'm', 'dd', 'd'];
@@ -545,6 +590,7 @@ class PengeTableMinus extends Plugin {
     if (typeof this.settings.dateJump !== 'boolean') this.settings.dateJump = DEFAULT_SETTINGS.dateJump;
     if (typeof this.settings.dateJumpNoAsk !== 'boolean') this.settings.dateJumpNoAsk = DEFAULT_SETTINGS.dateJumpNoAsk;
     if (typeof this.settings.anchorFormats !== 'string') this.settings.anchorFormats = DEFAULT_SETTINGS.anchorFormats;
+    if (typeof this.settings.weekdayFormats !== 'string') this.settings.weekdayFormats = DEFAULT_SETTINGS.weekdayFormats;
   }
 
   async saveSettings() {
@@ -1616,7 +1662,7 @@ class PengeTableMinus extends Plugin {
    * 给月记表格的每个 td 标上对应日期（ptm-datejump + data-ptm-date）。
    *
    * 规则：
-   *   · 表头 一~日 / 周X / 星期X / Mon~Sun 映射成星期几；
+   *   · 表头按「星期表头格式」配置映射成星期几（默认认 一~日 / 周X / 星期X / 礼拜X / Mon~Sun / 1~7）；
    *   · 第一列（标记 / 备忘 / 周记列）从上往下扫：遇到日期锚点就把它当作「这一行的星期一」，
    *     形如 21 / 21日 / 12-21 / 12月21日 / 2026-12-21（默认集合见设置页，可自定义增删），之后的每一行没有锚点就顺延一周（+7 天）；
    *   · 某一行定下星期一后，按列头星期差（一=0 天、二=+1 天……日=+6 天）推算整行日期；
@@ -1636,7 +1682,7 @@ class PengeTableMinus extends Plugin {
     if (!hr) return 0;
     const weekdays = Array.from(hr.children || [])
       .filter((c) => c && c.tagName === 'TH')
-      .map((th) => weekdayOfHeader(this.cellText(th)));
+      .map((th) => weekdayOfHeader(this.cellText(th), this.settings && this.settings.weekdayFormats));
     if (!weekdays.some((w) => w > 0)) return 0;
 
     const hasHead = !!table.querySelector('thead');
@@ -1774,7 +1820,7 @@ class PengeTableMinus extends Plugin {
     return true;
   }
 
-  /** 读 Obsidian 核心「日记」配置（folder + format）；读不到就用 Journal/YYYY/YYYYMM/YYYYMMDD。 */
+  /** 读 Obsidian 核心「日记」配置（folder + format）；读不到时 format 兜底 YYYY/YYYYMM/YYYYMMDD、folder 为空。 */
   async dailyConfig() {
     let cfg = null;
     try {
@@ -1920,6 +1966,9 @@ class PtmSettingTab extends PluginSettingTab {
     if (typeof root.empty === 'function') root.empty();
     else while (root.firstChild) root.removeChild(root.firstChild);
     const plugin = this.plugin;
+    const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    this._fmtInputsByKey = {};
+    if (!plugin._fmtGroupOpen) plugin._fmtGroupOpen = {};
 
     new Setting(root)
       .setName('Ctrl+点击单元格跳转日期')
@@ -1942,17 +1991,8 @@ class PtmSettingTab extends PluginSettingTab {
           await plugin.saveSettings();
         }));
 
-    const formatsOf = () => {
-      const raw = String(plugin.settings && plugin.settings.anchorFormats != null
-        ? plugin.settings.anchorFormats : DEFAULT_SETTINGS.anchorFormats);
-      return raw === '' ? [] : raw.split(/\r?\n/);
-    };
-    const commit = async (list) => {
-      plugin.settings.anchorFormats = list.join('\n');
-      await plugin.saveSettings();
-      plugin.refreshDateJump();
-    };
-    const previewOf = (setting, value) => {
+    /** 在设置行下方挂 / 更新预览框。 */
+    const attachPreview = (setting, text) => {
       const host = setting.infoEl
         || (setting.settingEl && setting.settingEl.querySelector && setting.settingEl.querySelector('.setting-item-info'))
         || setting.settingEl || setting.controlEl || root;
@@ -1964,64 +2004,130 @@ class PtmSettingTab extends PluginSettingTab {
         box.className = 'ptm-fmt-preview';
         host.appendChild(box);
       }
-      const pv = previewAnchorFormat(value);
-      box.textContent = '预览：' + (pv.text || '（空）') + (pv.hasDate ? '' : '（未包含日期记号）');
+      box.textContent = text;
     };
 
-    new Setting(root)
-      .setName('日期锚点格式')
-      .setDesc('第一列从上往下按行识别这些格式，命中即当作该行星期一。记号：yyyy=4 位年、yy=2 位年、mm/m=月、dd/d=日，其余字符按字面；[…] 内强制字面，# 开头为注释，忽略空格。示例：yyyy/mm/dd → 2026/12/21，ddD → 21D。顺序自上而下，先命中先用。')
-      .addButton((b) => b.setButtonText('添加格式').onClick(async () => {
-        const next = formatsOf();
-        next.push('');
-        await commit(next);
-        this.display();
-        const t = this._fmtInputs && this._fmtInputs[this._fmtInputs.length - 1];
-        if (t && t.inputEl && t.inputEl.focus) t.inputEl.focus();
-      }))
-      .addButton((b) => b.setButtonText('恢复默认').onClick(async () => {
-        await commit(DEFAULT_ANCHOR_FORMATS.slice());
-        this.display();
-      }));
+    /** 通用：一组逐行格式 = 标题行（添加 / 恢复默认）+ 每行输入框 / 删除按钮 / 预览。 */
+    const renderFormatSection = (opts) => {
+      const formatsOf = () => {
+        const raw = String(plugin.settings && plugin.settings[opts.key] != null
+          ? plugin.settings[opts.key] : DEFAULT_SETTINGS[opts.key]);
+        return raw === '' ? [] : raw.split(/\r?\n/);
+      };
+      const commit = async (list) => {
+        plugin.settings[opts.key] = list.join('\n');
+        await plugin.saveSettings();
+        plugin.refreshDateJump();
+      };
+      // 折叠容器：默认收起，点标题行展开 / 收起；展开状态记在插件实例上，重绘设置页时保留
+      const list = formatsOf();
+      let host = root;
+      if (doc) {
+        const group = doc.createElement('details');
+        group.className = 'ptm-fmt-group';
+        group.open = !!plugin._fmtGroupOpen[opts.key];
+        const summary = doc.createElement('summary');
+        summary.className = 'ptm-fmt-summary';
+        summary.textContent = opts.name + '（' + list.length + ' 项）';
+        const toggle = () => {
+          group.open = !group.open;
+          plugin._fmtGroupOpen[opts.key] = !!group.open;
+        };
+        summary.addEventListener('click', (ev) => {
+          if (ev && ev.preventDefault) ev.preventDefault();
+          toggle();
+        });
+        group.addEventListener('toggle', () => {
+          plugin._fmtGroupOpen[opts.key] = !!group.open;
+        });
+        group.appendChild(summary);
+        root.appendChild(group);
+        host = group;
+      }
 
-    const list = formatsOf();
-    this._fmtInputs = [];
-    if (!list.length) {
-      new Setting(root)
-        .setName('暂无格式')
-        .setDesc('点上方「添加格式」新建，或点「恢复默认」还原。');
-    }
-    list.forEach((fmt, idx) => {
-      const row = new Setting(root)
-        .setName('格式 ' + (idx + 1))
-        .addText((t) => {
-          if (t.inputEl && t.inputEl.addClass) t.inputEl.addClass('ptm-fmt-input');
-          if (t.setPlaceholder) t.setPlaceholder('例如 yyyy-m-d');
-          t.setValue(fmt).onChange(async (v) => {
-            const cur = formatsOf();
-            const str = String(v == null ? '' : v);
-            if (str.indexOf('\n') >= 0) {
-              cur.splice(idx, 1, ...str.split(/\r?\n/));
+      const header = new Setting(host)
+        .setName(opts.name)
+        .setDesc(opts.desc)
+        .addButton((b) => b.setButtonText('添加格式').onClick(async () => {
+          const next = formatsOf();
+          next.push('');
+          await commit(next);
+          this.display();
+          const inputs = this._fmtInputsByKey && this._fmtInputsByKey[opts.key];
+          const t = inputs && inputs[inputs.length - 1];
+          if (t && t.inputEl && t.inputEl.focus) t.inputEl.focus();
+        }))
+        .addButton((b) => b.setButtonText('恢复默认').onClick(async () => {
+          await commit(opts.defaults.slice());
+          this.display();
+        }));
+
+      const rows = [];
+      const inputs = [];
+      this._fmtInputsByKey[opts.key] = inputs;
+      if (!list.length) {
+        new Setting(host)
+          .setName('暂无格式')
+          .setDesc('点上方「添加格式」新建，或点「恢复默认」还原。');
+      }
+      list.forEach((fmt, idx) => {
+        const row = new Setting(host)
+          .setName('格式 ' + (idx + 1))
+          .addText((t) => {
+            if (t.inputEl && t.inputEl.addClass) t.inputEl.addClass('ptm-fmt-input');
+            if (t.setPlaceholder) t.setPlaceholder(opts.placeholder);
+            t.setValue(fmt).onChange(async (v) => {
+              const cur = formatsOf();
+              const str = String(v == null ? '' : v);
+              if (str.indexOf('\n') >= 0) {
+                cur.splice(idx, 1, ...str.split(/\r?\n/));
+                await commit(cur);
+                this.display();
+                return;
+              }
+              cur[idx] = str;
+              await commit(cur);
+              attachPreview(row, opts.previewOf(str));
+            });
+            inputs.push(t);
+          })
+          .addExtraButton((b) => b
+            .setIcon('trash')
+            .setTooltip('删除此格式')
+            .onClick(async () => {
+              const cur = formatsOf();
+              cur.splice(idx, 1);
               await commit(cur);
               this.display();
-              return;
-            }
-            cur[idx] = str;
-            await commit(cur);
-            previewOf(row, str);
-          });
-          this._fmtInputs.push(t);
-        })
-        .addExtraButton((b) => b
-          .setIcon('trash')
-          .setTooltip('删除此格式')
-          .onClick(async () => {
-            const cur = formatsOf();
-            cur.splice(idx, 1);
-            await commit(cur);
-            this.display();
-          }));
-      previewOf(row, fmt);
+            }));
+        attachPreview(row, opts.previewOf(fmt));
+        rows.push(row);
+      });
+      return { header, rows };
+    };
+
+    renderFormatSection({
+      key: 'anchorFormats',
+      defaults: DEFAULT_ANCHOR_FORMATS,
+      name: '日期锚点格式',
+      desc: '第一列从上往下按行识别这些格式，命中即当作该行星期一。记号：yyyy=4 位年、yy=2 位年、mm/m=月、dd/d=日，其余字符按字面；[…] 内强制字面，# 开头为注释，忽略空格。示例：yyyy/mm/dd → 2026/12/21，ddD → 21D。顺序自上而下，先命中先用。',
+      placeholder: '例如 yyyy-m-d',
+      previewOf: (v) => {
+        const pv = previewAnchorFormat(v);
+        return '预览：' + (pv.text || '（空）') + (pv.hasDate ? '' : '（未包含日期记号）');
+      },
+    });
+
+    renderFormatSection({
+      key: 'weekdayFormats',
+      defaults: DEFAULT_WEEKDAY_FORMATS,
+      name: '星期表头格式',
+      desc: '每行按「星期一～星期日」顺序给出 7 个星期值，列之间可用逗号 / 空格 / | 分隔，单个值内用 / 写别名（如 日/天）。表头命中即认定为该星期列；空白或认不出的列跳过。示例：一,二,三,四,五,六,日/天；Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday；1,2,3,4,5,6,7。顺序自上而下，先命中先用。',
+      placeholder: '例如 一,二,三,四,五,六,日/天',
+      previewOf: (v) => {
+        const pv = previewWeekdayFormat(v);
+        return '预览：' + (pv.text || '（空）') + (pv.ok ? '（周一～周日）' : '（需 7 个星期值，当前 ' + pv.count + ' 个）');
+      },
     });
   }
 }
@@ -2103,6 +2209,7 @@ class DateCreateModal extends Modal {
 PengeTableMinus.__test = {
   weekdayOfHeader, parseDateAnchor, dateStamp, isoOfStamp, weekdayOfStamp,
   formatDailyDate, compileAnchorFormat, previewAnchorFormat, DEFAULT_ANCHOR_FORMATS,
+  compileWeekdayFormat, previewWeekdayFormat, DEFAULT_WEEKDAY_FORMATS,
 };
 
 module.exports = PengeTableMinus;

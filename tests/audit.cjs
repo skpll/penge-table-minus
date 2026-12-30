@@ -101,6 +101,20 @@ ok('R38 日期锚点格式可配置（逐行编辑、增删、恢复默认、预
   /addText\(/.test(src) && /addExtraButton\(/.test(src) && /addButton\(/.test(src) &&
   /恢复默认/.test(src) && /previewAnchorFormat/.test(src) &&
   /this\.settings && this\.settings\.anchorFormats/.test(src));
+ok('R39 星期表头格式可配置（逐行编辑、增删、恢复默认、预览、按配置识别表头）',
+  /const DEFAULT_WEEKDAY_FORMATS = \[/.test(src) &&
+  src.includes('weekdayFormats: DEFAULT_WEEKDAY_FORMATS.join(\'\\n\')') &&
+  src.includes('DEFAULT_SETTINGS.weekdayFormats') &&
+  /function compileWeekdayFormat/.test(src) && /function previewWeekdayFormat/.test(src) &&
+  /weekdayOfHeader\(this\.cellText\(th\), this\.settings && this\.settings\.weekdayFormats\)/.test(src) &&
+  /name: '星期表头格式'/.test(src));
+ok('R40 日期锚点 / 星期表头块支持折叠，展开状态跨重绘保留',
+  /doc\.createElement\('details'\)/.test(src) &&
+  /doc\.createElement\('summary'\)/.test(src) &&
+  /plugin\._fmtGroupOpen\[opts\.key\]/.test(src) &&
+  /summary\.addEventListener\('click'/.test(src) &&
+  /\.ptm-fmt-group > summary\.ptm-fmt-summary/.test(css) &&
+  /\.ptm-fmt-group\[open\]/.test(css));
 
 console.log(`--- 复核: ${passed} passed / ${failed} failed ---`);
 if (failed) process.exit(1);

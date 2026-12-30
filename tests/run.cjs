@@ -1068,18 +1068,22 @@ async function run() {
   const tab = monthPlugin._settingTab;
   calls.settings = [];
   tab.display();
-  const pageSettings = calls.settings.filter((s) => s.containerEl === tab.containerEl);
-  ok('D17 设置页：两个开关 + 格式标题行 + 每种格式一行',
-    pageSettings.length === 3 + T.DEFAULT_ANCHOR_FORMATS.length,
+  const pageSettings = calls.settings.filter((s) => tab.containerEl.contains(s.containerEl));
+  const anchorIdx = pageSettings.findIndex((s) => s.name === '日期锚点格式');
+  const weekdayIdx = pageSettings.findIndex((s) => s.name === '星期表头格式');
+  ok('D17 设置页：两个开关 + 两组格式标题行 + 每种格式一行',
+    pageSettings.length === 4 + T.DEFAULT_ANCHOR_FORMATS.length + T.DEFAULT_WEEKDAY_FORMATS.length,
     pageSettings.length);
   ok('D18 设置页控件名称',
     pageSettings[0] && pageSettings[0].name === 'Ctrl+点击单元格跳转日期' &&
     pageSettings[1] && pageSettings[1].name === '创建日记前不再询问' &&
-    pageSettings[2] && pageSettings[2].name === '日期锚点格式' &&
-    pageSettings.slice(3).every((s, i) => s.name === '格式 ' + (i + 1)),
+    pageSettings[anchorIdx] && pageSettings[anchorIdx].name === '日期锚点格式' &&
+    pageSettings[weekdayIdx] && pageSettings[weekdayIdx].name === '星期表头格式' &&
+    pageSettings.slice(anchorIdx + 1, weekdayIdx).every((s, i) => s.name === '格式 ' + (i + 1)) &&
+    pageSettings.slice(weekdayIdx + 1).every((s, i) => s.name === '格式 ' + (i + 1)),
     pageSettings.map((s) => s.name));
-  const headerSetting = pageSettings[2];
-  const fmtRows = pageSettings.slice(3);
+  const headerSetting = pageSettings[anchorIdx];
+  const fmtRows = pageSettings.slice(anchorIdx + 1, weekdayIdx);
   ok('D18b 有添加格式 / 恢复默认按钮，每行有输入框、删除按钮和预览',
     headerSetting.buttons.length === 2 &&
     headerSetting.buttons[0].text === '添加格式' &&
@@ -1161,11 +1165,14 @@ async function run() {
     /\.ptm-mod \.ptm-table td\.ptm-datejump\s*\{[^}]*cursor:\s*var\(--cursor-link, pointer\)/.test(cssText));
 
   // 逐行编辑：改格式、删除、添加、自定义生效、恢复默认
-  const refreshRows = () => {
+  const refreshRows = (group) => {
     calls.settings = [];
     tab.display();
-    const all = calls.settings.filter((s) => s.containerEl === tab.containerEl);
-    return { header: all[2], rows: all.slice(3) };
+    const all = calls.settings.filter((s) => tab.containerEl.contains(s.containerEl));
+    const title = group === 'weekday' ? '星期表头格式' : '日期锚点格式';
+    const h = all.findIndex((s) => s.name === title);
+    const nxt = all.findIndex((s, i) => i > h && (s.name === '日期锚点格式' || s.name === '星期表头格式'));
+    return { header: all[h], rows: all.slice(h + 1, nxt < 0 ? all.length : nxt) };
   };
   let ui = refreshRows();
   await ui.rows[0].text.change('yyyy/mm/dd');
@@ -1208,6 +1215,125 @@ async function run() {
     ui.rows[0].text.value === 'yyyy-m-d' &&
     monthTable.querySelectorAll('.ptm-datejump').length === 4,
     monthTable.querySelectorAll('.ptm-datejump').length);
+
+  /* ---- 星期表头格式配置 ---- */
+  ok('D34 默认星期表头格式覆盖中文 / 英文 / 数字与别名', (() => {
+    const f = T.DEFAULT_WEEKDAY_FORMATS.join('\n');
+    const cases = [
+      ['一', 1], ['二', 2], ['日', 7], ['天', 7],
+      ['星期一', 1], ['星期天', 7],
+      ['周一', 1], ['周日', 7],
+      ['礼拜一', 1], ['礼拜天', 7],
+      ['Monday', 1], ['Wednesday', 3], ['Sunday', 7],
+      ['Mon', 1], ['Tue', 2], ['Sun', 7],
+      ['1', 1], ['3', 3], ['7', 7],
+      ['', 0], ['哈哈', 0], ['名称', 0],
+    ];
+    return cases.every((c) => T.weekdayOfHeader(c[0], f) === c[1]);
+  })());
+  ok('D35 自定义星期格式：空格分隔 / 别名 / 非法行忽略 / 空配置不识别', (() => {
+    const f = '# 注释\n甲 乙 丙 丁 戊 己 庚/日\nMonday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday';
+    return T.weekdayOfHeader('丙', f) === 3 &&
+      T.weekdayOfHeader('庚', f) === 7 &&
+      T.weekdayOfHeader('日', f) === 7 &&
+      T.weekdayOfHeader('Monday', f) === 1 &&
+      T.weekdayOfHeader('一', f) === 0 &&
+      T.compileWeekdayFormat('一,二,三') === null &&
+      T.previewWeekdayFormat('一,二,三').ok === false &&
+      T.previewWeekdayFormat('一,二,三').count === 3 &&
+      T.previewWeekdayFormat('一,二,三,四,五,六,日/天').text === '一 二 三 四 五 六 日/天' &&
+      T.weekdayOfHeader('一', '') === 0;
+  })());
+  ok('D36 设置页星期表头格式逐行控件与预览', (() => {
+    const w = refreshRows('weekday');
+    return w.header.buttons.length === 2 &&
+      w.header.buttons[0].text === '添加格式' &&
+      w.header.buttons[1].text === '恢复默认' &&
+      w.rows.length === T.DEFAULT_WEEKDAY_FORMATS.length &&
+      w.rows.every((s, i) => s.text && s.text.value === T.DEFAULT_WEEKDAY_FORMATS[i] &&
+        s.extraButtons.length === 1 && s.extraButtons[0].icon === 'trash' &&
+        s.el.querySelector('.ptm-fmt-preview') &&
+        s.el.querySelector('.ptm-fmt-preview').textContent ===
+          '预览：' + T.previewWeekdayFormat(T.DEFAULT_WEEKDAY_FORMATS[i]).text + '（周一～周日）');
+  })());
+  let wui = refreshRows('weekday');
+  await wui.rows[0].text.change('甲,乙,丙,丁,戊,己,庚/日');
+  ok('D37 星期表头格式改单行即时生效并更新预览',
+    monthPlugin.settings.weekdayFormats.split('\n')[0] === '甲,乙,丙,丁,戊,己,庚/日' &&
+    monthPlugin._data.weekdayFormats.split('\n')[0] === '甲,乙,丙,丁,戊,己,庚/日' &&
+    wui.rows[0].el.querySelector('.ptm-fmt-preview').textContent === '预览：甲 乙 丙 丁 戊 己 庚/日（周一～周日）');
+  await wui.rows[wui.rows.length - 1].extraButtons[0].click();
+  wui = refreshRows('weekday');
+  ok('D38 星期表头格式每行删除按钮生效',
+    wui.rows.length === T.DEFAULT_WEEKDAY_FORMATS.length - 1);
+  await wui.header.buttons[0].click();
+  wui = refreshRows('weekday');
+  ok('D39 星期表头格式添加格式按钮新增空行并提示需 7 项',
+    wui.rows.length === T.DEFAULT_WEEKDAY_FORMATS.length &&
+    wui.rows[wui.rows.length - 1].text.value === '' &&
+    /需 7 个星期值，当前 0 个/.test(wui.rows[wui.rows.length - 1].el.querySelector('.ptm-fmt-preview').textContent));
+  while (wui.rows.length > 1) {
+    await wui.rows[wui.rows.length - 1].extraButtons[0].click();
+    wui = refreshRows('weekday');
+  }
+  await wui.rows[0].text.change('甲,乙,丙,丁,戊,己,庚/日');
+  const wdTable = buildTable([['28', '', '', '1. 修复', '', '', '', '']], {
+    header: ['', '甲', '哈哈', '丙', '丁', '戊', '己', '庚'],
+  });
+  doc.body.appendChild(wdTable);
+  monthPlugin.enhance(wdTable);
+  const wtds = wdTable.querySelectorAll('tbody td');
+  ok('D40 自定义星期表头在月记表格里生效，空白 / 非法列跳过，旧标记即时重算',
+    monthPlugin.settings.weekdayFormats === '甲,乙,丙,丁,戊,己,庚/日' &&
+    monthPlugin._data.weekdayFormats === '甲,乙,丙,丁,戊,己,庚/日' &&
+    wtds[1].getAttribute('data-ptm-date') === '2026-12-28' &&
+    wtds[2].getAttribute('data-ptm-date') === null &&
+    wtds[3].getAttribute('data-ptm-date') === '2026-12-30' &&
+    wtds[7].getAttribute('data-ptm-date') === null &&
+    monthTable.querySelectorAll('.ptm-datejump').length === 0,
+    wtds.map((x) => x.getAttribute('data-ptm-date')));
+  await wui.header.buttons[1].click();
+  wui = refreshRows('weekday');
+  ok('D41 星期表头格式恢复默认后还原全部默认行并重算标记',
+    wui.rows.length === T.DEFAULT_WEEKDAY_FORMATS.length &&
+    wui.rows[0].text.value === T.DEFAULT_WEEKDAY_FORMATS[0] &&
+    monthTable.querySelectorAll('.ptm-datejump').length === 4,
+    monthTable.querySelectorAll('.ptm-datejump').length);
+  const legacyPlugin = Object.create(Ptm.prototype);
+  legacyPlugin.loadData = async () => ({ dateJump: true, dateJumpNoAsk: false, anchorFormats: 'd' });
+  await legacyPlugin.loadSettings();
+  ok('D42 老配置缺 weekdayFormats 时自动补默认值',
+    legacyPlugin.settings.weekdayFormats === T.DEFAULT_WEEKDAY_FORMATS.join('\n'));
+
+  /* ---- 两组格式块折叠 ---- */
+  const groups = tab.containerEl.querySelectorAll('.ptm-fmt-group');
+  ok('D43 日期锚点与星期表头各自包在可折叠块中，默认收起且显示项数',
+    groups.length === 2 &&
+    groups[0].open === false && groups[1].open === false &&
+    groups[0].querySelector('.ptm-fmt-summary').textContent ===
+      '日期锚点格式（' + T.DEFAULT_ANCHOR_FORMATS.length + ' 项）' &&
+    groups[1].querySelector('.ptm-fmt-summary').textContent ===
+      '星期表头格式（' + T.DEFAULT_WEEKDAY_FORMATS.length + ' 项）',
+    groups.map((g) => g.querySelector('summary') && g.querySelector('summary').textContent));
+  groups[0].querySelector('summary').fire('click');
+  ok('D44 点标题展开只影响本组',
+    groups[0].open === true && groups[1].open === false &&
+    monthPlugin._fmtGroupOpen.anchorFormats === true &&
+    monthPlugin._fmtGroupOpen.weekdayFormats === undefined);
+  await refreshRows().header.buttons[0].click();
+  const g2 = tab.containerEl.querySelectorAll('.ptm-fmt-group');
+  ok('D45 重绘设置页后展开状态与项数保留',
+    g2[0].open === true && g2[1].open === false &&
+    g2[0].querySelector('summary').textContent ===
+      '日期锚点格式（' + (T.DEFAULT_ANCHOR_FORMATS.length + 1) + ' 项）',
+    g2.map((g) => [g.open, g.querySelector('summary').textContent]));
+  g2[0].querySelector('summary').fire('click');
+  g2[1].querySelector('summary').fire('click');
+  ok('D46 可再次收起并展开另一组',
+    g2[0].open === false && g2[1].open === true &&
+    monthPlugin._fmtGroupOpen.anchorFormats === false &&
+    monthPlugin._fmtGroupOpen.weekdayFormats === true);
+  await refreshRows().header.buttons[1].click();
 
   /* ---- 不接管主插件已处理的表 ---- */
   const t5 = buildTable([['x']], { header: ['h'] });

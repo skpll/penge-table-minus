@@ -292,6 +292,35 @@
   cursor: var(--cursor-link, pointer);
 }
 
+/* 设置页里日期锚点 / 星期表头两组的折叠容器：默认收起，点标题展开 */
+.ptm-fmt-group {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-block: 4px;
+}
+
+.ptm-fmt-group > summary.ptm-fmt-summary {
+  cursor: pointer;
+  list-style: none;
+  font-weight: 600;
+  padding: 6px 2px;
+  user-select: none;
+}
+
+.ptm-fmt-group > summary.ptm-fmt-summary::-webkit-details-marker {
+  display: none;
+}
+
+.ptm-fmt-group > summary.ptm-fmt-summary::before {
+  content: "▸";
+  display: inline-block;
+  margin-inline-end: 6px;
+  color: var(--text-muted);
+}
+
+.ptm-fmt-group[open] > summary.ptm-fmt-summary::before {
+  content: "▾";
+}
+
 /* 设置页里逐行编辑日期格式时的输入框与预览 */
 .ptm-fmt-input {
   width: 220px;
