@@ -122,7 +122,7 @@ ok('R41 单元格内 --- 识别为水平分割线并打断列表',
   /\.ptm-table td hr\.ptm-hr/.test(css));
 ok('R42 右键选中文字快速链接到当日日记（查标题 / 按序号新建 / 直接建日记 / 跳转）',
   /workspace\.on\('editor-menu'/.test(src) &&
-  /QUICK_LINK_ITEM = '快速链接到笔记'/.test(src) &&
+  /QUICK_LINK_ITEM = '新增快速链接'/.test(src) &&
   /function noteHeadings/.test(src) &&
   /function nextHeadingNumber/.test(src) &&
   /function quickLinkText/.test(src) &&
@@ -131,6 +131,95 @@ ok('R42 右键选中文字快速链接到当日日记（查标题 / 按序号新
   /if \(createdHeading\) await this\.jumpToHeading\(file, createdHeading\)/.test(src) &&
   /setName\('右键选中文字快速链接到笔记'\)/.test(src) &&
   !/openDaily\(iso\)/.test(src.slice(src.indexOf('async quickLinkSelection'))));
+ok('R43 右键链接统一入口「万链」：原生新增链接 / 新增外部链接收进子菜单并改名，快速链接并入同一分区',
+  /const LINK_MENU_TITLE = '万链'/.test(src) &&
+  /const LINK_MENU_ICON = 'lucide-link-2'/.test(src) &&
+  /const NATIVE_LINK_SECTION = 'selection-link'/.test(src) &&
+  /const LINK_NOTE_ITEM = '新增笔记链接'/.test(src) &&
+  /const LINK_EXTERNAL_ITEM = '新增外部链接'/.test(src) &&
+  /function nativeLinkKind/.test(src) &&
+  /it\.section === NATIVE_LINK_SECTION/.test(src) &&
+  /menu\.setSectionSubmenu\(NATIVE_LINK_SECTION, \{ title: LINK_MENU_TITLE, icon: LINK_MENU_ICON \}\)/.test(src) &&
+  /setSection\(NATIVE_LINK_SECTION\)/.test(src) &&
+  /this\.bindLinkMenu\(menu, editor, view\)/.test(src) &&
+  /quickLinkTarget\(editor, view\)/.test(src));
+ok('R44 已有链接上右键：万链改为「取消链接」，按笔记 / 外链 / 快速链接分别走确认与清理流程',
+  /const LINK_CANCEL_ITEM = '取消链接'/.test(src) &&
+  /function parseLinksInLine/.test(src) &&
+  /function findLinkAt/.test(src) &&
+  /function removeHeadingBlock/.test(src) &&
+  /linkAtCursor\(editor, view\)/.test(src) &&
+  /setTitle\(LINK_CANCEL_ITEM\)/.test(src) &&
+  /items\.splice\(i, 1\)/.test(src) &&
+  /class LinkConfirmModal extends Modal/.test(src) &&
+  /async cancelLink\(editor, view, link\)/.test(src) &&
+  /async cancelQuickLink\(editor, view, link, sourcePath\)/.test(src) &&
+  /async deleteVaultFile\(file\)/.test(src) &&
+  /async resolveLinkFile\(target, sourcePath, opts\)/.test(src) &&
+  /confirmLabel: '都删除'/.test(src) && /cancelLabel: '都保留'/.test(src) &&
+  /if \(!res\.hadBody\)/.test(src) &&
+  /取消链接后，该外部链接地址会丢失/.test(src));
+
+ok('R45 无选区直接右键链接：捕获 contextmenu（含 pop-out 文档），按鼠标位置用 posAtMouse + getClickableTokenAt 识别',
+  /bindContextCapture\(doc\)/.test(src) &&
+  /registerDomEvent\(doc, 'contextmenu'/.test(src) &&
+  /this\.bindContextCapture\(typeof document/.test(src) &&
+  /this\.bindContextCapture\(d\)/.test(src) &&
+  /this\._ctxDocs/.test(src) &&
+  /_lastContextMenu/.test(src) &&
+  /freshContextMenu\(view\)/.test(src) &&
+  /linkFromContext\(editor, view, ctx\)/.test(src) &&
+  /editor\.posAtMouse\(ctx\.ev\)/.test(src) &&
+  /editor\.getClickableTokenAt\(pos\)/.test(src) &&
+  /selectedDateCell\(editor, view\)/.test(src) &&
+  /t\.closest\('td'\)/.test(src) &&
+  /if \(ctx\) \{[\s\S]{0,400}linkFromContext/.test(src));
+
+ok('R46 渲染态链接右键：订阅 link-menu / url-menu，挂同一套「万链 → 取消链接」，点击时回源文件定位并还原',
+  /workspace\.on\('link-menu'/.test(src) &&
+  /workspace\.on\('url-menu'/.test(src) &&
+  /bindRenderedLinkMenu\(menu, linktext, sourcePath, file, source\)/.test(src) &&
+  /bindRenderedUrlMenu\(menu, url\)/.test(src) &&
+  /applyCancelLinkMenu\(menu, onCancel\)/.test(src) &&
+  /__ptmCancelLink/.test(src) &&
+  /function findLinkInContent/.test(src) &&
+  /function replaceLinkInContent/.test(src) &&
+  /function lineStartOffset/.test(src) &&
+  /async cancelRenderedLink\(info\)/.test(src) &&
+  /async replaceRenderedLinkWithText\(sourceFile, linktext, display, hint\)/.test(src) &&
+  /freshContextEvent\(\)/.test(src) &&
+  /viewOfElement\(el\)/.test(src) &&
+  /source === 'editor'\) return false/.test(src));
+
+ok('R47 渲染态「万链」位置对齐编辑器菜单：placeLinkSection 把 selection-link 插到 link / info / open 之后',
+  /placeLinkSection\(menu\)/.test(src) &&
+  /Array\.isArray\(menu && menu\.sections\)/.test(src) &&
+  /sections\.indexOf\(NATIVE_LINK_SECTION\) >= 0/.test(src) &&
+  /\['link', 'info', 'open'\]/.test(src) &&
+  /sections\.splice\(at, 0, NATIVE_LINK_SECTION\)/.test(src) &&
+  /sections\.unshift\(NATIVE_LINK_SECTION\)/.test(src) &&
+  (src.match(/this\.placeLinkSection\(menu\);/g) || []).length >= 2);
+
+ok('R48 取消链接健壮性：带锚点笔记链接认对笔记、当前笔记不被删、渲染态同名链接按上下文定位、同文件快速链接一步算出最终文本',
+  /function plainHint/.test(src) &&
+  /function commonSuffixLen/.test(src) &&
+  /function commonPrefixLen/.test(src) &&
+  /function sameVaultPath/.test(src) &&
+  /function findSameLinkInContent/.test(src) &&
+  /function removeHeadingAndUnlink/.test(src) &&
+  /function siblingTextOf/.test(src) &&
+  /function domLinkHint/.test(src) &&
+  /function findLinkInContent\(content, linktext, hint\)/.test(src) &&
+  /this\.resolveLinkFile\(link\.note \|\| link\.target, sourcePath\)/.test(src) &&
+  /sameVaultPath\(file\.path, sourcePath\)/.test(src) &&
+  /sameVaultPath\(file\.path, sourceFile\.path\)/.test(src) &&
+  /这条链接指向当前笔记本身/.test(src) &&
+  /const sameFile = sameVaultPath\(file\.path, sourcePath\)/.test(src) &&
+  /removeHeadingAndUnlink\(content, link\.anchor, link\)/.test(src) &&
+  /hint: domLinkHint\(ctx\.ev\.target\)/.test(src) &&
+  /hint: domLinkHint\(target\)/.test(src) &&
+  /const loc = findLinkInContent\(content, linktext, hint\)/.test(src) &&
+  /startLine: hit\.line, endLine/.test(src));
 
 console.log(`--- 复核: ${passed} passed / ${failed} failed ---`);
 if (failed) process.exit(1);

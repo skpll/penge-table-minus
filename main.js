@@ -8,10 +8,13 @@
  *   4. 标题行默认居中，并沿用笔记里已记录的表头对齐；
  *   5. 月记表格（文件名 202612 这类）里 Ctrl+点击单元格，跳到那一格的日记；
  *      日记不存在时按 Dust Calendar 的样子弹确认框，确认后建好并打开。
+ *   6. 编辑器右键选中文字：把原生「新增链接」「新增外部链接」与月记表格的
+ *      「新增快速链接」收进同一个「万链」子菜单，原生两项不再直接露在顶层；
+ *      光标停在已有的链接上右键时，万链里改为「取消链接」。
  *
- * 没有命令、没有菜单、没有合并单元格、没有代码块 / 图片渲染、
+ * 没有命令、没有自建菜单、没有合并单元格、没有代码块 / 图片渲染、
  * 没有置顶、没有排序、没有诊断。类名统一 ptm- 前缀，与主插件互不干扰。
- * 设置页有两个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
+ * 设置页有三个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
  *
  * ★ 数据兼容：元数据格式与主插件完全一致（同一段位顺序、同一张表键算法），
  *   所以两个插件可以读同一份 penge-table；本插件写回时会原样保留合并 / 排序段，
@@ -49,8 +52,17 @@ const COL_GUIDE = 'ptm-col-guide';
 const ROW_GUIDE = 'ptm-row-guide';
 const DATE_CLASS = 'ptm-datejump';
 const DATE_ATTR = 'data-ptm-date';
-/** 右键选中文字后的菜单项文字。 */
-const QUICK_LINK_ITEM = '快速链接到笔记';
+/** 编辑器右键菜单的统一链接入口「万链」及其子项文案。 */
+const LINK_MENU_TITLE = '万链';
+const LINK_MENU_ICON = 'lucide-link-2';
+/** Obsidian 原生「新增链接」「新增外部链接」所在的分区（编辑器右键菜单）。 */
+const NATIVE_LINK_SECTION = 'selection-link';
+const LINK_NOTE_ITEM = '新增笔记链接';
+const LINK_EXTERNAL_ITEM = '新增外部链接';
+/** 月记表格里框选文字后的快速链接子项。 */
+const QUICK_LINK_ITEM = '新增快速链接';
+/** 光标停在已有链接上时，万链里的唯一子项。 */
+const LINK_CANCEL_ITEM = '取消链接';
 /** 按住 Ctrl / Cmd 时挂在 body 上的类：配合 CSS 把可跳转格子的光标换成链接光标。 */
 const MOD_CLASS = 'ptm-mod';
 
@@ -126,6 +138,370 @@ function validQuickLinkText(text) {
 function quickLinkText(basename, headingAnchor, label) {
   return '[[' + String(basename || '') + '#' + String(headingAnchor || '')
     + '\\|' + String(label || '') + ']]';
+}
+
+/**
+ * 判断编辑器右键菜单项是 Obsidian 原生两个链接项里的哪一个：
+ *   'note'     → 新增链接（内链，图标 lucide-link）
+ *   'external' → 新增外部链接（图标 lucide-external-link）
+ *   ''         → 认不出（不是链接项）
+ * 优先看图标（真实菜单项的 iconEl 里是带 lucide-* 类的 svg），其次看标题兜底。
+ */
+function nativeLinkKind(item) {
+  if (!item) return '';
+  let icon = '';
+  try {
+    const el = item.iconEl;
+    const svg = el && typeof el.querySelector === 'function' ? el.querySelector('svg') : null;
+    const cls = svg && svg.classList ? Array.from(svg.classList) : [];
+    for (let i = 0; i < cls.length; i++) {
+      const c = cls[i];
+      if (c && c !== 'svg-icon') { icon = c; break; }
+    }
+  } catch (e) { /* 忽略 */ }
+  if (!icon && typeof item.icon === 'string') icon = item.icon;
+  if (icon) {
+    if (icon.indexOf('external') >= 0) return 'external';
+    if (icon.indexOf('link') >= 0) return 'note';
+  }
+  let title = '';
+  try {
+    title = String((item.titleEl && item.titleEl.textContent) || item.title || '').trim();
+  } catch (e) { title = ''; }
+  if (!title) return '';
+  if (/外部|external/i.test(title)) return 'external';
+  if (/链接|鏈接|link/i.test(title)) return 'note';
+  return '';
+}
+
+/**
+ * 扫描一行文本里所有链接（双链 / Markdown 外链），按出现位置从左到右返回：
+ *   { kind:'wiki'|'external', start, end, raw, label, display, target, note, anchor, url }
+ * 图片（![]() / ![[...]]）不算，直接跳过。
+ * 双链支持表格里转义的竖线 `\|`；note 为 # 之前的部分，anchor 为 # 之后的标题锚点。
+ */
+function parseLinksInLine(line) {
+  const s = String(line == null ? '' : line);
+  const out = [];
+  let m;
+  const reWiki = /(!?)\[\[([^\[\]\n]+?)\]\]/g;
+  while ((m = reWiki.exec(s))) {
+    if (m[1] === '!') continue;
+    const start = m.index;
+    const end = start + m[0].length;
+    const inner = m[2];
+    let target = inner;
+    let label = '';
+    const p = inner.search(/\\?\|/);
+    if (p >= 0) {
+      target = inner.slice(0, p);
+      label = inner.slice(p + (inner.charAt(p) === '\\' ? 2 : 1));
+    }
+    let note = target;
+    let anchor = '';
+    const h = target.indexOf('#');
+    if (h >= 0) {
+      note = target.slice(0, h);
+      anchor = target.slice(h + 1);
+    }
+    out.push({
+      kind: 'wiki', start, end, raw: m[0], label, target, note, anchor,
+      url: '', display: label || target,
+    });
+  }
+  const reMd = /(!?)\[([^\]\n]*)\]\(([^)\n]*)\)/g;
+  while ((m = reMd.exec(s))) {
+    if (m[1] === '!') continue;
+    const start = m.index;
+    const end = start + m[0].length;
+    if (out.some((x) => start < x.end && end > x.start)) continue;
+    out.push({
+      kind: 'external', start, end, raw: m[0], label: m[2], display: m[2],
+      url: String(m[3] || '').trim(), target: '', note: '', anchor: '',
+    });
+  }
+  out.sort((a, b) => a.start - b.start);
+  return out;
+}
+
+/**
+ * 光标 / 选区命中的链接：
+ *   · 有选区（selFromCh < selToCh）→ 链接范围与选区有交叠即命中；
+ *   · 无选区 → 光标字符落在链接范围内（start <= ch < end）才命中。
+ */
+function findLinkAt(lineText, ch, selFromCh, selToCh) {
+  const links = parseLinksInLine(lineText);
+  const hasSel = typeof selFromCh === 'number' && typeof selToCh === 'number' && selToCh > selFromCh;
+  for (const l of links) {
+    if (hasSel) {
+      if (selFromCh < l.end && selToCh > l.start) return l;
+    } else if (ch >= l.start && ch < l.end) {
+      return l;
+    }
+  }
+  return null;
+}
+
+/**
+ * 把一段文本压成便于比对的样子：剥离 Markdown 修饰、折叠空白。
+ * 只用于「渲染态同名链接」定位时的上下文打分，不做严格解析。
+ */
+function plainHint(text) {
+  return String(text == null ? '' : text)
+    .replace(/\\\|/g, '|')
+    .replace(/\[\[([^\[\]\n]*?)\]\]/g, (all, inner) => {
+      const p = inner.search(/\\?\|/);
+      return p >= 0 ? inner.slice(p + (inner.charAt(p) === '\\' ? 2 : 1)) : inner;
+    })
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/\[\[|\]\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function commonSuffixLen(a, b) {
+  const x = String(a == null ? '' : a);
+  const y = String(b == null ? '' : b);
+  let n = 0;
+  while (n < x.length && n < y.length && x.charAt(x.length - 1 - n) === y.charAt(y.length - 1 - n)) n++;
+  return n;
+}
+
+function commonPrefixLen(a, b) {
+  const x = String(a == null ? '' : a);
+  const y = String(b == null ? '' : b);
+  let n = 0;
+  while (n < x.length && n < y.length && x.charAt(n) === y.charAt(n)) n++;
+  return n;
+}
+
+/**
+ * 在整篇源文本里按右键链接的文本（内链 `笔记#锚点` / 外链网址）找对应链接：
+ * 返回 { line, hit }（hit 同 parseLinksInLine 的条目），找不到返回 null。
+ * 渲染态右键只拿得到链接文本，拿不到行列号，靠它回源文件定位。
+ * 同一段链接文字在文里出现多次时，用 hint（点中元素前后的文字 + 同名链接里第几个）挑出实际点中的那一处。
+ */
+function findLinkInContent(content, linktext, hint) {
+  const want = String(linktext == null ? '' : linktext).trim();
+  if (!want) return null;
+  const unesc = (s) => String(s == null ? '' : s).replace(/\\\|/g, '|').replace(/\\#/g, '#');
+  const dec = (s) => { try { return decodeURIComponent(s); } catch (e) { return s; } };
+  const wantKey = dec(unesc(want));
+  const src = String(content == null ? '' : content);
+  const lines = src.split(/\r?\n/);
+  const cands = [];
+  for (let i = 0; i < lines.length; i++) {
+    const links = parseLinksInLine(lines[i]);
+    for (let j = 0; j < links.length; j++) {
+      const l = links[j];
+      if (l.kind === 'wiki') {
+        const canon = l.note + (l.anchor ? '#' + l.anchor : '');
+        if (canon === want || dec(unesc(canon)) === wantKey) cands.push({ line: i, hit: l });
+      } else if (l.url) {
+        if (l.url === want || dec(l.url) === wantKey) cands.push({ line: i, hit: l });
+      }
+    }
+  }
+  if (!cands.length) return null;
+  if (cands.length === 1) return cands[0];
+  // 同名链接多处：按右键元素前后的文字给每个候选打分，越贴近分越高
+  const hbTail = hint && hint.before ? plainHint(hint.before).slice(-24) : '';
+  const haHead = hint && hint.after ? plainHint(hint.after).slice(0, 24) : '';
+  let best = null;
+  let bestScore = -1;
+  for (let i = 0; i < cands.length; i++) {
+    const c = cands[i];
+    const base = lineStartOffset(src, c.line) + c.hit.start;
+    const beforeWin = plainHint(src.slice(Math.max(0, base - 120), base));
+    const afterWin = plainHint(src.slice(base + c.hit.raw.length, base + c.hit.raw.length + 120));
+    let score = 0;
+    if (hbTail) score += commonSuffixLen(beforeWin, hbTail) * 2;
+    if (haHead) score += commonPrefixLen(afterWin, haHead);
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+  if (bestScore > 0) return best;
+  // 上下文无从比对（例如 DOM 没给出文字）：退到「同名链接里的第几个」
+  const idx = hint && typeof hint.index === 'number' && hint.index >= 0 ? hint.index : 0;
+  return cands[Math.min(idx, cands.length - 1)];
+}
+
+/** 两个 vault 路径是否指同一个文件（忽略大小写、斜杠方向与首尾斜杠）。 */
+function sameVaultPath(a, b) {
+  const norm = (p) => String(p == null ? '' : p).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+  const x = norm(a);
+  if (!x) return false;
+  return x === norm(b);
+}
+
+/** 在给定文本里找和 link 同一条链接（先按原样 raw 精确找）；返回 { line, hit } 或 null。 */
+function findSameLinkInContent(content, link) {
+  if (!link) return null;
+  const lines = String(content == null ? '' : content).split(/\r?\n/);
+  const raw = String(link.raw || '');
+  const cands = [];
+  for (let i = 0; i < lines.length; i++) {
+    parseLinksInLine(lines[i]).forEach((l) => {
+      if (raw) { if (l.raw === raw) cands.push({ line: i, hit: l }); return; }
+      if ((l.target || l.url) === (link.target || link.url) && l.label === link.label) cands.push({ line: i, hit: l });
+    });
+  }
+  if (!cands.length) return null;
+  if (cands.length === 1) return cands[0];
+  const exact = cands.find((c) => c.line === link.line && c.hit.start === link.start);
+  if (exact) return exact;
+  return cands.find((c) => c.line === link.line) || cands[0];
+}
+
+/** 某个 0 基行号的行首在整篇文本里的字符偏移。 */
+function lineStartOffset(content, line) {
+  const s = String(content == null ? '' : content);
+  let off = 0;
+  for (let i = 0; i < line; i++) {
+    const nl = s.indexOf('\n', off);
+    if (nl < 0) return s.length;
+    off = nl + 1;
+  }
+  return off;
+}
+
+/** 把整篇文本里第 line 行 [start, end) 的片段替换成 text，返回新文本。 */
+function replaceLinkInContent(content, line, start, end, text) {
+  const s = String(content == null ? '' : content);
+  const base = lineStartOffset(s, line);
+  return s.slice(0, base + start) + String(text == null ? '' : text) + s.slice(base + end);
+}
+
+/**
+ * 删除目标笔记里的某个标题块：
+ *   · 标题下没有正文 → 只删标题行；
+ *   · 标题下有正文 → 删掉标题行与正文（直到下一个同级或更高级标题，子标题算正文）；
+ *   · 删掉的是 `# N. 标题` 时，下方同级标题的序号依次前移（大于 N 的减 1）。
+ * 返回 { ok, hadBody, title, text, removed }；找不到标题时 ok=false。
+ */
+function removeHeadingBlock(content, anchor) {
+  const src = String(content == null ? '' : content);
+  const want = String(anchor == null ? '' : anchor).trim();
+  if (!want) return { ok: false };
+  const eol = /\r\n/.test(src) ? '\r\n' : '\n';
+  const lines = src.split(/\r?\n/);
+  const headings = noteHeadings(src);
+  const hit = headings.find((h) => h.title === want || h.text.trim() === want || h.text === String(anchor));
+  if (!hit) return { ok: false };
+  const idx = headings.indexOf(hit);
+  let endLine = lines.length;
+  for (let i = idx + 1; i < headings.length; i++) {
+    if (headings[i].level <= hit.level) { endLine = headings[i].line; break; }
+  }
+  const body = lines.slice(hit.line + 1, endLine);
+  const hadBody = body.some((l) => l.trim() !== '');
+  const removed = lines.slice(hit.line, endLine).join(eol);
+  const nextLines = lines.slice(0, hit.line).concat(lines.slice(endLine));
+  const delta = endLine - hit.line;
+
+  // 重排下方同级标题的序号
+  const num = /^(\d+)([.、)])/.exec(hit.title);
+  if (num) {
+    const n = parseInt(num[1], 10);
+    for (let i = idx + 1; i < headings.length; i++) {
+      const h = headings[i];
+      if (h.level !== hit.level || h.line < endLine) continue;
+      const nm = /^(\d+)([.、)])(.*)$/.exec(h.title);
+      if (!nm) continue;
+      if (parseInt(nm[1], 10) <= n) continue;
+      const li = h.line - delta;
+      if (li < 0 || li >= nextLines.length) continue;
+      const nextTitle = String(parseInt(nm[1], 10) - 1) + nm[2] + nm[3];
+      nextLines[li] = nextLines[li].replace(
+        /^([ \t]{0,3}#{1,6}[ \t]+)(.+?)([ \t]*)$/,
+        (all, pre, t, tail) => pre + nextTitle + tail
+      );
+    }
+  }
+  return {
+    ok: true, hadBody, title: hit.title, text: nextLines.join(eol), removed,
+    startLine: hit.line, endLine,
+  };
+}
+
+/**
+ * 同一篇笔记内的「删标题块 + 重排下方序号 + 把链接还原为文字」一步算完。
+ * 删标题会让下面的行整体上移，所以链接的行号要按被删掉的行数重算；
+ * 链接正好落在被删块里（表格就在该标题正文中）时，删完链接也一起没了。
+ */
+function removeHeadingAndUnlink(content, anchor, link) {
+  const res = removeHeadingBlock(content, anchor);
+  if (!res.ok) return { ok: false };
+  const removedLines = res.endLine - res.startLine;
+  let text = res.text;
+  if (link && typeof link.line === 'number' && link.line >= 0
+    && typeof link.start === 'number' && typeof link.end === 'number') {
+    const shown = link.display == null ? '' : String(link.display);
+    if (link.line >= res.endLine) {
+      text = replaceLinkInContent(text, link.line - removedLines, link.start, link.end, shown);
+    } else if (link.line < res.startLine) {
+      text = replaceLinkInContent(text, link.line, link.start, link.end, shown);
+    }
+  }
+  return { ok: true, hadBody: res.hadBody, title: res.title, text, removed: res.removed };
+}
+
+/** 沿父级收集某个节点一侧的文本（最多 limit 字符），用于渲染态取链接上下文。 */
+function siblingTextOf(node, dir, limit) {
+  let out = '';
+  let cur = node;
+  let guard = 0;
+  while (cur && guard < 6 && out.length < limit) {
+    const parent = cur.parentNode;
+    const kids = parent && parent.childNodes;
+    if (!kids || typeof kids.length !== 'number') break;
+    let i = -1;
+    for (let k = 0; k < kids.length; k++) {
+      if (kids[k] === cur) { i = k; break; }
+    }
+    if (i < 0) break;
+    for (let k = i + (dir < 0 ? -1 : 1); k >= 0 && k < kids.length && out.length < limit; k += (dir < 0 ? -1 : 1)) {
+      const t = kids[k] && kids[k].textContent != null ? String(kids[k].textContent) : '';
+      out = dir < 0 ? (t + out) : (out + t);
+    }
+    cur = parent;
+    guard++;
+  }
+  return out;
+}
+
+/**
+ * 渲染态右键：从点中的元素取出「链接前后的文字 + 同名链接里第几个」，
+ * 供 findLinkInContent 在同一段链接文字出现多次时定位到实际点中的那一处。
+ */
+function domLinkHint(el) {
+  const hint = { before: '', after: '', index: -1 };
+  if (!el) return hint;
+  try {
+    const anchor = (typeof el.closest === 'function' && el.closest('a')) || el;
+    hint.before = siblingTextOf(anchor, -1, 160).slice(-40);
+    hint.after = siblingTextOf(anchor, 1, 160).slice(0, 40);
+    const scope = (typeof anchor.closest === 'function'
+      && anchor.closest('.markdown-preview-view, .markdown-source-view, .workspace-leaf-content')) || null;
+    if (scope && typeof scope.querySelectorAll === 'function') {
+      const keyOf = (a) => {
+        const k = (a && typeof a.getAttribute === 'function'
+          && (a.getAttribute('data-href') || a.getAttribute('href'))) || '';
+        return k || (a && a.textContent != null ? String(a.textContent) : '');
+      };
+      const targetKey = keyOf(anchor);
+      const all = scope.querySelectorAll('.internal-link, .external-link');
+      let idx = -1;
+      let total = 0;
+      for (let i = 0; i < all.length; i++) {
+        if (keyOf(all[i]) !== targetKey) continue;
+        if (all[i] === anchor) idx = total;
+        total++;
+      }
+      if (idx >= 0) hint.index = idx;
+    }
+  } catch (e) { /* 忽略 */ }
+  return hint;
 }
 
 /* ============================ 小工具 ============================ */
@@ -547,11 +923,24 @@ class PengeTableMinus extends Plugin {
     this._docs = [];
     this._observer = null;
     this._modWins = new Set();
+    this._ctxDocs = new Set();
+    this._lastContextMenu = null;
 
     this.addSettingTab(new PtmSettingTab(this.app, this));
     this.bindModifierKeys();
+    // 右键直接点在链接上（没有选区、光标也不在链接里）时，菜单回调拿不到鼠标位置；
+    // 在捕获阶段记下这次 contextmenu 事件，供 bindLinkMenu 用 editor.posAtMouse 定位链接。
+    this.bindContextCapture(typeof document !== 'undefined' ? document : null);
     this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor, view) => {
-      try { this.bindQuickLinkMenu(menu, editor, view); } catch (e) { this.warn('快速链接菜单失败', e); }
+      try { this.bindLinkMenu(menu, editor, view); } catch (e) { this.warn('万链菜单失败', e); }
+    }));
+    // 阅读模式 / Live Preview 里已渲染的链接（含表格格子里的链接）右键：
+    // Obsidian 不走 editor-menu，而是直接拼链接菜单并派发 link-menu / url-menu。
+    this.registerEvent(this.app.workspace.on('link-menu', (menu, linktext, sourcePath, file, source) => {
+      try { this.bindRenderedLinkMenu(menu, linktext, sourcePath, file, source); } catch (e) { this.warn('万链菜单失败', e); }
+    }));
+    this.registerEvent(this.app.workspace.on('url-menu', (menu, url) => {
+      try { this.bindRenderedUrlMenu(menu, url); } catch (e) { this.warn('万链菜单失败', e); }
     }));
 
     // 阅读模式 / Live Preview 都走这一个后处理器
@@ -684,10 +1073,31 @@ class PengeTableMinus extends Plugin {
   }
 
   bindExtraDocs() {
+    const main = typeof document !== 'undefined' ? document : null;
     this.documents().forEach((d) => {
-      if (d === (typeof document !== 'undefined' ? document : null)) return;
+      if (d === main) return;
       try { this.enhanceAllIn(d); } catch (e) { /* 忽略 */ }
+      // pop-out 窗口各自一个 document：右键捕获也得挂上，否则在弹窗里右键链接没有「万链」
+      try { this.bindContextCapture(d); } catch (e) { /* 忽略 */ }
     });
+  }
+
+  /** 在某个 document 上捕获 contextmenu（主窗口与每个 pop-out 各挂一次，不重复注册）。 */
+  bindContextCapture(doc) {
+    if (!doc || typeof doc.addEventListener !== 'function') return false;
+    if (!this._ctxDocs) this._ctxDocs = new Set();
+    if (this._ctxDocs.has(doc)) return false;
+    this._ctxDocs.add(doc);
+    try {
+      this.registerDomEvent(doc, 'contextmenu', (ev) => {
+        try { this._lastContextMenu = { ev, t: Date.now() }; } catch (e) { /* 忽略 */ }
+      }, true);
+      return true;
+    } catch (e) {
+      this._ctxDocs.delete(doc);
+      this.warn('绑定右键捕获失败', e);
+      return false;
+    }
   }
 
   /** 窗口缩放 / 侧栏开合后重判「放不放得下」，否则宽表会一直停在旧判断上。 */
@@ -2030,48 +2440,704 @@ class PengeTableMinus extends Plugin {
   }
 
   /**
-   * 月记表格中框选文字 → 右键「快速链接到笔记」。
-   * 目标日记由格子的 data-ptm-date 决定，与 Ctrl+点击跳转共用同一套日期推算。
+   * 编辑器右键菜单的统一链接入口「万链」：
+   *   · 光标停在已有链接（笔记链接 / 外部链接 / 快速链接）上时：
+   *     把原生两项从菜单移除，万链里只留「取消链接」；
+   *   · 否则沿用原逻辑：Obsidian 原生把「新增链接」「新增外部链接」放在
+   *     selection-link 分区，把该分区整体变成「万链」子菜单（停上去自动展开），
+   *     并改写两个原生项的文案：新增链接 → 新增笔记链接；
+   *   · 月记表格日期格里框选文字时，再把「新增快速链接」并入同一子菜单。
    */
-  bindQuickLinkMenu(menu, editor, view) {
-    if (!menu || !editor || !this.settings || !this.settings.quickLink) return false;
-    const sel = String(typeof editor.getSelection === 'function' ? (editor.getSelection() || '') : '').trim();
-    if (!validQuickLinkText(sel)) return false;
+  /**
+   * 已有链接右键：把菜单的链接入口统一改成「万链 → 取消链接」。
+   * 同一个菜单可能同时收到 editor-menu 与 link-menu / url-menu，用标记保证只挂一次。
+   */
+  /**
+   * 把「万链」分区摆到菜单靠上的位置（紧跟「复制链接」之后，与编辑器菜单一致）。
+   *   · 编辑器菜单（editor-menu）：Obsidian 原生已把 selection-link 声明在 link 之后，无需处理；
+   *   · 渲染态菜单（阅读视图 / Live Preview 的链接与表格）：Obsidian 用 addSections 预声明了
+   *     分区顺序（open / link / selection / clipboard / ...），但里面没有 selection-link，
+   *     不补位置的话我们的项会被 sort() 按「首次出现」排到菜单最底部。
+   * 这里在 sections 里把 selection-link 插到 link（或 info / open）之后，渲染位置就一致了。
+   */
+  placeLinkSection(menu) {
+    try {
+      const sections = Array.isArray(menu && menu.sections) ? menu.sections : null;
+      if (!sections || sections.indexOf(NATIVE_LINK_SECTION) >= 0) return false;
+      const anchors = ['link', 'info', 'open'];
+      let at = -1;
+      for (let k = 0; k < anchors.length; k++) {
+        const i = sections.indexOf(anchors[k]);
+        if (i >= 0) { at = i + 1; break; }
+      }
+      if (at < 0) sections.unshift(NATIVE_LINK_SECTION);
+      else sections.splice(at, 0, NATIVE_LINK_SECTION);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  applyCancelLinkMenu(menu, onCancel) {
+    if (!menu) return false;
+    if (menu.__ptmCancelLink) return true;
+    menu.__ptmCancelLink = true;
+    const items = Array.isArray(menu.items) ? menu.items : [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it && it.section === NATIVE_LINK_SECTION) items.splice(i, 1);
+    }
+    if (typeof menu.setSectionSubmenu === 'function') {
+      try {
+        menu.setSectionSubmenu(NATIVE_LINK_SECTION, { title: LINK_MENU_TITLE, icon: LINK_MENU_ICON });
+      } catch (e) { this.warn('万链子菜单配置失败', e); }
+    }
+    this.placeLinkSection(menu);
+    if (typeof menu.addItem === 'function') {
+      menu.addItem((item) => {
+        item.setTitle(LINK_CANCEL_ITEM).setIcon('unlink');
+        if (typeof item.setSection === 'function') item.setSection(NATIVE_LINK_SECTION);
+        item.onClick(() => { try { return onCancel(); } catch (e) { this.warn('取消链接失败', e); } });
+      });
+    }
+    return true;
+  }
+
+  /**
+   * 渲染态链接（阅读视图 / Live Preview 里已渲染的表格与链接）右键：
+   * 这类菜单由 Obsidian 直接拼装，不会触发 editor-menu（只有 link-menu / url-menu），
+   * 所以单独在 link-menu / url-menu 上挂「万链 → 取消链接」。
+   *   · link-menu：内链（含快速链接）→ 通过右键目标所在 td 判断是不是月记表格日期格；
+   *   · url-menu：外链 → 从右键目标反查所在笔记，回源文件定位链接文字。
+   */
+  bindRenderedLinkMenu(menu, linktext, sourcePath, file, source) {
+    if (!menu || typeof menu.addItem !== 'function') return false;
+    const text = String(linktext || '').trim();
+    if (!text) return false;
+    // 编辑器里的链接右键由 editor-menu 那条路处理，避免同一次右键挂两次
+    if (source === 'editor') return false;
+    const ctx = this.freshContextEvent();
+    if (!ctx) return false;
+    const target = ctx.ev.target;
+    if (!target || typeof target.closest !== 'function') return false;
+    // 只处理正文区域里的链接（属性面板 / 侧边栏列表 / PDF 等不动）
+    if (!target.closest('.markdown-preview-view, .markdown-source-view')) return false;
+    let kind = 'note';
+    let iso = '';
+    if (text.indexOf('#') >= 0) {
+      try {
+        const td = target.closest('td');
+        if (td && td.getAttribute && td.getAttribute(DATE_ATTR)) {
+          const tr = td.parentElement;
+          const firstCell = !!(tr && tr.children && tr.children[0] === td);
+          if (!firstCell) { kind = 'quick'; iso = td.getAttribute(DATE_ATTR) || ''; }
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+    return this.applyCancelLinkMenu(menu, () => this.cancelRenderedLink({
+      kind, iso, linktext: text, sourcePath: String(sourcePath || ''),
+      hint: domLinkHint(ctx.ev.target),
+    }));
+  }
+
+  /** 渲染态外链右键：url-menu 只给网址，笔记路径从右键目标所在视图反查。 */
+  bindRenderedUrlMenu(menu, url) {
+    if (!menu || typeof menu.addItem !== 'function') return false;
+    const text = String(url || '').trim();
+    if (!text) return false;
+    const ctx = this.freshContextEvent();
+    if (!ctx) return false;
+    const target = ctx.ev.target;
+    if (!target || typeof target.closest !== 'function') return false;
+    if (!target.closest('.markdown-preview-view, .markdown-source-view')) return false;
+    const view = this.viewOfElement(target);
+    let sourcePath = '';
+    try {
+      if (view && view.file && view.file.path) sourcePath = view.file.path;
+      else {
+        const ws = this.app && this.app.workspace;
+        const af = ws && typeof ws.getActiveFile === 'function' ? ws.getActiveFile() : null;
+        if (af && af.path) sourcePath = af.path;
+      }
+    } catch (e) { sourcePath = ''; }
+    if (!sourcePath) return false;
+    return this.applyCancelLinkMenu(menu, () => this.cancelRenderedLink({
+      kind: 'external', iso: '', linktext: text, sourcePath,
+      hint: domLinkHint(target),
+    }));
+  }
+
+  /** 最近一次右键事件（不依赖 view，3 秒内有效）；菜单回调拿不到鼠标位置时靠它。 */
+  freshContextEvent() {
+    const ctx = this._lastContextMenu;
+    if (!ctx || !ctx.ev) return null;
+    if (Date.now() - ctx.t > 3000) return null;
+    return ctx;
+  }
+
+  /** 按 DOM 元素反查它所在的工作区视图（主窗口 / pop-out 都适用）。 */
+  viewOfElement(el) {
+    try {
+      const ws = this.app && this.app.workspace;
+      let found = null;
+      if (ws && typeof ws.iterateAllLeaves === 'function') {
+        ws.iterateAllLeaves((leaf) => {
+          if (found) return;
+          const v = leaf && leaf.view;
+          const root = v && (v.contentEl || v.containerEl);
+          if (root && typeof root.contains === 'function' && root.contains(el)) found = v;
+        });
+      }
+      if (found) return found;
+      if (ws && typeof ws.getActiveViewOfType === 'function') {
+        return ws.getActiveViewOfType(MarkdownView);
+      }
+    } catch (e) { /* 忽略 */ }
+    return null;
+  }
+
+  bindLinkMenu(menu, editor, view) {
+    if (!menu || !editor) return false;
+    const items = Array.isArray(menu.items) ? menu.items : [];
+    const link = this.linkAtCursor(editor, view);
+    if (link) {
+      return this.applyCancelLinkMenu(menu, () => this.cancelLink(editor, view, link));
+    }
+    const natives = items.filter((it) => it && it.section === NATIVE_LINK_SECTION);
+    const target = this.quickLinkTarget(editor, view);
+    if (!natives.length && !target) return false;
+
+    // 1. 识别两个原生链接项并按统一文案改名（先按图标，认不出再按出现顺序兜底）
+    let noteItem = null;
+    let extItem = null;
+    const rest = [];
+    natives.forEach((it) => {
+      const kind = nativeLinkKind(it);
+      if (kind === 'external' && !extItem) extItem = it;
+      else if (kind === 'note' && !noteItem) noteItem = it;
+      else rest.push(it);
+    });
+    rest.forEach((it) => {
+      if (!noteItem) noteItem = it;
+      else if (!extItem) extItem = it;
+    });
+    const retitle = (it, title) => {
+      try { if (it && typeof it.setTitle === 'function') it.setTitle(title); } catch (e) { /* 忽略 */ }
+    };
+    retitle(noteItem, LINK_NOTE_ITEM);
+    retitle(extItem, LINK_EXTERNAL_ITEM);
+
+    // 2. 把原生分区变成「万链」子菜单
+    if (typeof menu.setSectionSubmenu === 'function') {
+      try {
+        menu.setSectionSubmenu(NATIVE_LINK_SECTION, { title: LINK_MENU_TITLE, icon: LINK_MENU_ICON });
+      } catch (e) { this.warn('万链子菜单配置失败', e); }
+    }
+    this.placeLinkSection(menu);
+
+    // 3. 月记表格日期格的「新增快速链接」并入同一个子菜单
+    if (target) {
+      menu.addItem((item) => {
+        item.setTitle(QUICK_LINK_ITEM).setIcon('link');
+        if (typeof item.setSection === 'function') item.setSection(NATIVE_LINK_SECTION);
+        item.onClick(() => this.quickLinkSelection(editor, target.from, target.to, target.iso, target.sel));
+      });
+    }
+    return true;
+  }
+
+  /** 最近一次右键事件：3 秒内有效，且目标在当前视图内才算。 */
+  freshContextMenu(view) {
+    const ctx = this._lastContextMenu;
+    if (!ctx || !ctx.ev) return null;
+    if (Date.now() - ctx.t > 3000) return null;
+    const target = ctx.ev.target;
+    if (view && view.contentEl && target && typeof view.contentEl.contains === 'function'
+      && !view.contentEl.contains(target)) return null;
+    return ctx;
+  }
+
+  /**
+   * 用右键位置定位链接（没有选区、光标也不在链接上时靠它）：
+   *   editor.posAtMouse(事件) → 鼠标处位置；
+   *   editor.getClickableTokenAt(位置) → Obsidian 认出的可点击 token（双链 / 外链）；
+   *   再回到该行源文本用 parseLinksInLine 找到整段 `[[...]]` / `[文字](地址)`。
+   */
+  linkFromContext(editor, view, ctx) {
+    if (!ctx || !ctx.ev || typeof editor.posAtMouse !== 'function'
+      || typeof editor.getClickableTokenAt !== 'function') return null;
+    let pos = null;
+    try { pos = editor.posAtMouse(ctx.ev); } catch (e) { pos = null; }
+    if (!pos) return null;
+    let tok = null;
+    try { tok = editor.getClickableTokenAt(pos); } catch (e) { tok = null; }
+    if (!tok || (tok.type !== 'internal-link' && tok.type !== 'external-link' && tok.type !== 'external-ref-link')) {
+      return null;
+    }
+    const line = tok.start && typeof tok.start.line === 'number' ? tok.start.line : pos.line;
+    const lineText = String(editor.getLine(line) || '');
+    let hit = null;
+    if (tok.start && tok.end) {
+      const sc = tok.start.ch;
+      const ec = tok.end.line === line && typeof tok.end.ch === 'number' ? tok.end.ch : lineText.length;
+      const links = parseLinksInLine(lineText);
+      hit = links.find((l) => l.start <= sc && l.end >= ec)
+        || links.find((l) => sc >= l.start && sc < l.end) || null;
+    }
+    if (!hit && tok.start) hit = findLinkAt(lineText, tok.start.ch);
+    if (!hit) return null;
+    return { hit, line };
+  }
+
+  /** 把命中的链接整理成带类型的信息对象（line 为链接所在行）。 */
+  describeLink(editor, view, hit, line) {
+    let kind = hit.kind === 'external' ? 'external' : 'note';
+    let iso = '';
+    if (hit.kind === 'wiki') {
+      const td = this.selectedDateCell(editor, view);
+      if (td && td.getAttribute && td.getAttribute(DATE_ATTR)) {
+        const tr = td.parentElement;
+        const firstCell = !!(tr && tr.children && tr.children[0] === td);
+        if (!firstCell && hit.anchor) {
+          kind = 'quick';
+          iso = td.getAttribute(DATE_ATTR) || '';
+        }
+      }
+    }
+    return {
+      kind, line, start: hit.start, end: hit.end, raw: hit.raw,
+      label: hit.label, display: hit.display, target: hit.target,
+      note: hit.note, anchor: hit.anchor, url: hit.url, iso,
+    };
+  }
+
+  /** 右键位置 / 光标 / 选区命中的已有链接：返回 { kind, line, start, end, ... }，否则 null。 */
+  linkAtCursor(editor, view) {
+    if (!editor || typeof editor.getLine !== 'function') return null;
+    // 1) 有本次右键事件：以鼠标实际点中的位置为准（哪怕光标或选区在别处）
+    const ctx = this.freshContextMenu(view);
+    if (ctx) {
+      const clicked = this.linkFromContext(editor, view, ctx);
+      if (clicked) return this.describeLink(editor, view, clicked.hit, clicked.line);
+      // 支持按坐标取 token 的版本里，鼠标处不是链接就明确返回，不拿旧光标位置兜底
+      if (typeof editor.posAtMouse === 'function' && typeof editor.getClickableTokenAt === 'function') {
+        return null;
+      }
+    }
+    // 2) 键盘菜单 / 旧版取不到鼠标位置：按光标 / 选区认链接
     const from = typeof editor.getCursor === 'function' ? editor.getCursor('from') : null;
     const to = typeof editor.getCursor === 'function' ? editor.getCursor('to') : null;
-    if (!from || !to || (from.line === to.line && from.ch === to.ch)) return false;
+    if (!from) return null;
+    const lineText = String(editor.getLine(from.line) || '');
+    const multi = !!(to && to.line !== from.line);
+    let selFrom;
+    let selTo;
+    if (to && !multi && to.ch !== from.ch) {
+      selFrom = Math.min(from.ch, to.ch);
+      selTo = Math.max(from.ch, to.ch);
+    }
+    const hit = findLinkAt(lineText, from.ch, selFrom, selTo);
+    if (!hit) return null;
+    return this.describeLink(editor, view, hit, from.line);
+  }
+
+  /** 把链接替换回原始文字。 */
+  replaceLinkWithText(editor, link) {
+    if (!editor || !link || typeof editor.replaceRange !== 'function') return false;
+    try {
+      editor.replaceRange(String(link.display == null ? '' : link.display),
+        { line: link.line, ch: link.start }, { line: link.line, ch: link.end });
+      return true;
+    } catch (e) { this.warn('取消链接失败', e); return false; }
+  }
+
+  /** 链接目标 → vault 里的笔记文件；找不到返回 null。 */
+  async resolveLinkFile(target, sourcePath, opts) {
+    const name = String(target || '').trim();
+    const vault = this.app && this.app.vault;
+    if (name) {
+      try {
+        const mc = this.app && this.app.metadataCache;
+        if (mc && typeof mc.getFirstLinkpathDest === 'function') {
+          const f = mc.getFirstLinkpathDest(name, sourcePath || '');
+          if (f) return f;
+        }
+      } catch (e) { /* 忽略 */ }
+      const p = /\.md$/i.test(name) ? name : name + '.md';
+      const direct = this.vaultItem(name) || this.vaultItem(p);
+      if (direct) return direct;
+      try {
+        if (vault && typeof vault.getMarkdownFiles === 'function') {
+          const lower = name.toLowerCase();
+          const pLower = p.toLowerCase();
+          const list = vault.getMarkdownFiles() || [];
+          const hit = list.find((f) => {
+            if (!f) return false;
+            const fp = String(f.path || '');
+            const fb = String(f.basename || fp.split('/').pop().replace(/\.md$/i, ''));
+            return fb.toLowerCase() === lower || fp.toLowerCase() === pLower
+              || fp.toLowerCase().endsWith('/' + pLower);
+          });
+          if (hit) return hit;
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+    if (opts && opts.iso) {
+      try {
+        const parts = String(opts.iso).split('-').map((x) => Number(x));
+        if (parts.length === 3 && parts.every((n) => isFinite(n) && n > 0)) {
+          const path = await this.dailyPathFor({ y: parts[0], m: parts[1], d: parts[2] });
+          if (path) {
+            const f = this.vaultItem(path);
+            if (f) return f;
+          }
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+    return null;
+  }
+
+  /** 整篇写回目标笔记：开着编辑器优先走编辑器，其次 vault.modify。 */
+  async writeFileContent(file, next) {
+    if (!file) return false;
+    const ed = this.editorForFile(file);
+    if (ed) {
+      try {
+        const cur = String(ed.getValue() || '');
+        if (cur !== next) {
+          const end = ed.offsetToPos(cur.length);
+          ed.replaceRange(next, { line: 0, ch: 0 }, end);
+        }
+        return true;
+      } catch (e) { this.warn('写回目标笔记失败，改用 vault.modify', e); }
+    }
+    try {
+      const vault = this.app && this.app.vault;
+      if (vault && typeof vault.modify === 'function') {
+        await vault.modify(file, next);
+        return true;
+      }
+    } catch (e) { this.warn('写回目标笔记失败', e); }
+    return false;
+  }
+
+  /** 删除 vault 里的文件：优先进回收站，其次直接删。 */
+  async deleteVaultFile(file) {
+    const vault = this.app && this.app.vault;
+    if (!vault || !file) return false;
+    try {
+      if (typeof vault.trash === 'function') { await vault.trash(file, true); return true; }
+    } catch (e) { this.warn('移入回收站失败，改用直接删除', e); }
+    try {
+      if (typeof vault.delete === 'function') { await vault.delete(file); return true; }
+    } catch (e) { this.warn('删除笔记文件失败', e); }
+    return false;
+  }
+
+  /** 当前视图对应的源文件路径（解析相对链接用）。 */
+  sourcePathOf(editor, view) {
+    try {
+      if (view && view.file && view.file.path) return view.file.path;
+      const ws = this.app && this.app.workspace;
+      const af = ws && typeof ws.getActiveFile === 'function' ? ws.getActiveFile() : null;
+      if (af && af.path) return af.path;
+    } catch (e) { /* 忽略 */ }
+    return '';
+  }
+
+  /** 「万链 → 取消链接」总入口：按链接类型走不同的确认 / 删除流程。 */
+  async cancelLink(editor, view, link) {
+    if (!editor || !link) return false;
+    const sourcePath = this.sourcePathOf(editor, view);
+    if (link.kind === 'external') {
+      if (!link.url) return this.replaceLinkWithText(editor, link);
+      const lines = ['取消链接后，该外部链接地址会丢失：', link.url];
+      if (link.label && link.label !== link.url) lines.push('链接文字：' + link.label);
+      new LinkConfirmModal(this.app, {
+        title: '取消外部链接',
+        lines,
+        confirmLabel: '确定',
+        cancelLabel: '取消',
+        confirm: () => { this.replaceLinkWithText(editor, link); },
+      }).open();
+      return true;
+    }
+    if (link.kind === 'quick') {
+      return this.cancelQuickLink(editor, view, link, sourcePath);
+    }
+    // 笔记链接：笔记不存在直接取消；存在则弹窗确认都保留 / 都删除
+    const file = await this.resolveLinkFile(link.note || link.target, sourcePath);
+    if (!file) return this.replaceLinkWithText(editor, link);
+    if (sameVaultPath(file.path, sourcePath)) {
+      // 链接指向当前这篇笔记本身：不能把当前笔记删掉，只能取消链接
+      new LinkConfirmModal(this.app, {
+        title: '取消笔记链接',
+        lines: [
+          '这条链接指向当前笔记本身。',
+          '只会取消链接，不会删除这篇笔记。',
+        ],
+        confirmLabel: '取消链接',
+        cancelLabel: '取消',
+        confirm: () => { this.replaceLinkWithText(editor, link); },
+      }).open();
+      return true;
+    }
+    const name = file.path || link.target;
+    new LinkConfirmModal(this.app, {
+      title: '取消笔记链接',
+      lines: [
+        '「' + name + '」存在对应的笔记。',
+        '删除会同时取消链接并删掉对应的笔记文件。',
+      ],
+      confirmLabel: '都删除',
+      cancelLabel: '都保留',
+      confirm: async () => {
+        this.replaceLinkWithText(editor, link);
+        await this.deleteVaultFile(file);
+      },
+    }).open();
+    return true;
+  }
+
+  /** 取消快速链接：目标笔记标题下无正文直接删标题并重排序号；有正文先弹窗确认。 */
+  async cancelQuickLink(editor, view, link, sourcePath) {
+    const file = await this.resolveLinkFile(link.note, sourcePath, { iso: link.iso });
+    if (!file) { this.replaceLinkWithText(editor, link); return true; }
+    // 表格就写在这篇日记里时，标题和链接在同一份文本里：必须一次算出「删标题 + 重排序号 + 还原链接」的最终文本，
+    // 否则先整篇写回编辑器会让链接的行列号失效，链接还原不回去。
+    const sameFile = sameVaultPath(file.path, sourcePath);
+    const content = await this.readFileContent(file);
+    const res = removeHeadingBlock(content, link.anchor);
+    if (!res.ok) { this.replaceLinkWithText(editor, link); return true; }
+    if (!res.hadBody) {
+      if (sameFile) {
+        const fin = removeHeadingAndUnlink(content, link.anchor, link);
+        if (fin.ok) await this.writeFileContent(file, fin.text);
+        else this.replaceLinkWithText(editor, link);
+      } else {
+        await this.writeFileContent(file, res.text);
+        this.replaceLinkWithText(editor, link);
+      }
+      return true;
+    }
+    new LinkConfirmModal(this.app, {
+      title: '取消快速链接',
+      lines: [
+        '标题「' + res.title + '」下还有正文。',
+        '确定后会删除该标题及其下的正文内容，并取消这条链接。',
+      ],
+      confirmLabel: '确定',
+      cancelLabel: '取消',
+      confirm: async () => {
+        const cur = await this.readFileContent(file);
+        if (sameFile) {
+          // 确认期间文本可能被动过：按当前内容重新定位这条链接
+          const found = findSameLinkInContent(cur, link);
+          const curLink = found ? Object.assign({}, found.hit, { line: found.line }) : link;
+          const fin = removeHeadingAndUnlink(cur, link.anchor, curLink);
+          if (fin.ok) await this.writeFileContent(file, fin.text);
+          return;
+        }
+        const again = removeHeadingBlock(cur, link.anchor);
+        if (again.ok) await this.writeFileContent(file, again.text);
+        this.replaceLinkWithText(editor, link);
+      },
+    }).open();
+    return true;
+  }
+
+  /**
+   * 渲染态（阅读视图 / Live Preview 已渲染内容）的「取消链接」：
+   * 菜单只给链接文本与源文件路径，点击时重新读源文件、按文本定位当前链接，
+   * 再走与编辑器路径一致的确认 / 删除流程。
+   */
+  async cancelRenderedLink(info) {
+    if (!info) return false;
+    const sourcePath = String(info.sourcePath || '');
+    const linktext = String(info.linktext || '').trim();
+    const hint = info.hint || null;
+    const sourceFile = sourcePath ? this.vaultItem(sourcePath) : null;
+    if (!sourceFile || !linktext) return false;
+    const content = await this.readFileContent(sourceFile);
+    const loc = findLinkInContent(content, linktext, hint);
+    if (!loc) return false;
+    const hit = loc.hit;
+    const display = hit.display == null ? '' : String(hit.display);
+    const kind = info.kind === 'quick' ? 'quick' : (info.kind === 'external' ? 'external' : 'note');
+
+    if (kind === 'external') {
+      const url = hit.url || '';
+      if (!url) return this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+      const lines = ['取消链接后，该外部链接地址会丢失：', url];
+      if (hit.label && hit.label !== url) lines.push('链接文字：' + hit.label);
+      new LinkConfirmModal(this.app, {
+        title: '取消外部链接',
+        lines,
+        confirmLabel: '确定',
+        cancelLabel: '取消',
+        confirm: () => { this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint); },
+      }).open();
+      return true;
+    }
+
+    if (kind === 'quick') {
+      let iso = info.iso || '';
+      if (!iso && /^\d{8}$/.test(hit.note || '')) {
+        iso = hit.note.slice(0, 4) + '-' + hit.note.slice(4, 6) + '-' + hit.note.slice(6, 8);
+      }
+      const file = await this.resolveLinkFile(hit.note, sourcePath, { iso });
+      if (!file) return this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+      const daily = await this.readFileContent(file);
+      const res = removeHeadingBlock(daily, hit.anchor);
+      if (!res.ok) return this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+      if (!res.hadBody) {
+        await this.writeFileContent(file, res.text);
+        return this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+      }
+      new LinkConfirmModal(this.app, {
+        title: '取消快速链接',
+        lines: [
+          '标题「' + res.title + '」下还有正文。',
+          '确定后会删除该标题及其下的正文内容，并取消这条链接。',
+        ],
+        confirmLabel: '确定',
+        cancelLabel: '取消',
+        confirm: async () => {
+          const cur = await this.readFileContent(file);
+          const again = removeHeadingBlock(cur, hit.anchor);
+          if (again.ok) await this.writeFileContent(file, again.text);
+          await this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+        },
+      }).open();
+      return true;
+    }
+
+    const file = await this.resolveLinkFile(hit.note || hit.target, sourcePath);
+    if (!file) return this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+    if (sameVaultPath(file.path, sourceFile.path)) {
+      new LinkConfirmModal(this.app, {
+        title: '取消笔记链接',
+        lines: [
+          '这条链接指向当前笔记本身。',
+          '只会取消链接，不会删除这篇笔记。',
+        ],
+        confirmLabel: '取消链接',
+        cancelLabel: '取消',
+        confirm: () => { this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint); },
+      }).open();
+      return true;
+    }
+    const name = file.path || hit.target || hit.note;
+    new LinkConfirmModal(this.app, {
+      title: '取消笔记链接',
+      lines: [
+        '「' + name + '」存在对应的笔记。',
+        '删除会同时取消链接并删掉对应的笔记文件。',
+      ],
+      confirmLabel: '都删除',
+      cancelLabel: '都保留',
+      confirm: async () => {
+        await this.replaceRenderedLinkWithText(sourceFile, linktext, display, hint);
+        await this.deleteVaultFile(file);
+      },
+    }).open();
+    return true;
+  }
+
+  /** 把源文件里的渲染态链接还原为原始文字：有编辑器走编辑器，否则走 vault 改写。 */
+  async replaceRenderedLinkWithText(sourceFile, linktext, display, hint) {
+    if (!sourceFile) return false;
+    let ed = null;
+    try { ed = this.editorForFile(sourceFile); } catch (e) { ed = null; }
+    if (ed) {
+      try {
+        const content = String(ed.getValue() || '');
+        const loc = findLinkInContent(content, linktext, hint);
+        if (!loc) return false;
+        const text = String(display == null ? loc.hit.display : display);
+        ed.replaceRange(text,
+          { line: loc.line, ch: loc.hit.start }, { line: loc.line, ch: loc.hit.end });
+        return true;
+      } catch (e) { this.warn('编辑器取消链接失败，改用 vault 改写', e); }
+    }
+    try {
+      const vault = this.app && this.app.vault;
+      const apply = (data) => {
+        const loc = findLinkInContent(data, linktext, hint);
+        if (!loc) return data;
+        return replaceLinkInContent(data, loc.line, loc.hit.start, loc.hit.end,
+          display == null ? loc.hit.display : display);
+      };
+      if (vault && typeof vault.process === 'function') {
+        let changed = false;
+        await vault.process(sourceFile, (data) => {
+          const next = apply(data);
+          changed = next !== data;
+          return next;
+        });
+        return changed;
+      }
+      if (vault && typeof vault.modify === 'function' && typeof vault.read === 'function') {
+        const cur = String(await vault.read(sourceFile) || '');
+        const next = apply(cur);
+        if (next === cur) return false;
+        await vault.modify(sourceFile, next);
+        return true;
+      }
+    } catch (e) { this.warn('取消链接失败', e); }
+    return false;
+  }
+
+  /** 快速链接的前置检查：通过时返回 { from, to, iso, sel }，否则 null。 */
+  quickLinkTarget(editor, view) {
+    if (!editor || !this.settings || !this.settings.quickLink) return null;
+    const sel = String(typeof editor.getSelection === 'function' ? (editor.getSelection() || '') : '').trim();
+    if (!validQuickLinkText(sel)) return null;
+    const from = typeof editor.getCursor === 'function' ? editor.getCursor('from') : null;
+    const to = typeof editor.getCursor === 'function' ? editor.getCursor('to') : null;
+    if (!from || !to || (from.line === to.line && from.ch === to.ch)) return null;
     // 已经在双链里就不再套一层
     if (typeof editor.getLine === 'function') {
       const lineText = String(editor.getLine(from.line) || '');
       const before = lineText.slice(0, from.ch);
       const after = lineText.slice(to.ch);
-      if (before.lastIndexOf('[[') > before.lastIndexOf(']]') && after.indexOf(']]') >= 0) return false;
+      if (before.lastIndexOf('[[') > before.lastIndexOf(']]') && after.indexOf(']]') >= 0) return null;
     }
     const td = this.selectedDateCell(editor, view);
-    if (!td) return false;
+    if (!td) return null;
     const iso = td.getAttribute ? td.getAttribute(DATE_ATTR) : '';
-    if (!iso) return false;
+    if (!iso) return null;
     const tr = td.parentElement;
-    if (tr && tr.children && tr.children[0] === td) return false;
-    menu.addItem((item) => {
-      item.setTitle(QUICK_LINK_ITEM).setIcon('link')
-        .onClick(() => this.quickLinkSelection(editor, from, to, iso, sel));
-    });
-    return true;
+    if (tr && tr.children && tr.children[0] === td) return null;
+    return { from, to, iso, sel };
   }
 
-  /** 从 DOM 选区 / 光标坐标反查所在的 td（Live Preview 下选区在 .cm-content 内）。 */
+  /** 从右键目标 / DOM 选区 / 光标坐标反查所在的 td（Live Preview 下选区在 .cm-content 内）。 */
   selectedDateCell(editor, view) {
     const root = (view && view.contentEl && view.contentEl.ownerDocument)
       || (typeof document !== 'undefined' ? document : null);
     if (!root) return null;
     let td = null;
+    // 1) 右键直接点中的 td（没有选区时最可靠）
     try {
-      const s = typeof root.getSelection === 'function' ? root.getSelection() : null;
-      const node = s && (s.anchorNode || s.focusNode);
-      const el = node && node.nodeType === 3 ? (node.parentElement || node.parentNode) : node;
-      if (el && el.closest) td = el.closest('td');
+      const ctx = this.freshContextMenu(view);
+      if (ctx && ctx.ev) {
+        const t = ctx.ev.target;
+        if (t && t.closest) td = t.closest('td');
+        if (!td && typeof root.elementFromPoint === 'function') {
+          const el = root.elementFromPoint(ctx.ev.clientX, ctx.ev.clientY);
+          if (el && el.closest) td = el.closest('td');
+        }
+      }
     } catch (e) { /* 忽略 */ }
+    // 2) DOM 选区 anchorNode
+    if (!td) {
+      try {
+        const s = typeof root.getSelection === 'function' ? root.getSelection() : null;
+        const node = s && (s.anchorNode || s.focusNode);
+        const el = node && node.nodeType === 3 ? (node.parentElement || node.parentNode) : node;
+        if (el && el.closest) td = el.closest('td');
+      } catch (e) { /* 忽略 */ }
+    }
+    // 3) 光标坐标
     if (!td && editor && typeof editor.coordsAtPos === 'function' && typeof root.elementFromPoint === 'function') {
       try {
         const pos = editor.getCursor ? editor.getCursor('from') : null;
@@ -2231,7 +3297,7 @@ class PtmSettingTab extends PluginSettingTab {
 
     new Setting(root)
       .setName('右键选中文字快速链接到笔记')
-      .setDesc('月记表格中框选一段文字，右键「快速链接到笔记」：在对应日记中查找含该文字的标题，有则插入标题链接；没有则按序号新建标题并跳转。日记不存在时直接创建，不弹窗。')
+      .setDesc('月记表格中框选一段文字，右键「万链 → 新增快速链接」：在对应日记中查找含该文字的标题，有则插入标题链接；没有则按序号新建标题并跳转。日记不存在时直接创建，不弹窗。')
       .addToggle((t) => t
         .setValue(!!(plugin.settings && plugin.settings.quickLink))
         .onChange(async (v) => {
@@ -2454,12 +3520,79 @@ class DateCreateModal extends Modal {
   }
 }
 
+/* ============================ 取消链接确认弹窗 ============================ */
+
+/**
+ * 取消链接时的通用确认窗：标题 + 若干行提示文字 + 取消 / 确定按钮。
+ * 文案、按钮文字（如「都保留 / 都删除」）由调用方传入。
+ */
+class LinkConfirmModal extends Modal {
+  constructor(app, opts) {
+    super(app);
+    this.opts = opts || {};
+    this._confirmed = false;
+  }
+
+  onOpen() {
+    const content = this.contentEl;
+    if (!content) return;
+    const doc = content.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return;
+
+    if (this.titleEl) {
+      const h = doc.createElement('h1');
+      h.textContent = this.opts.title || '提示';
+      this.titleEl.appendChild(h);
+    }
+
+    (this.opts.lines || []).forEach((line) => {
+      const p = doc.createElement('p');
+      p.className = 'ptm-confirm-line';
+      p.textContent = String(line == null ? '' : line);
+      content.appendChild(p);
+    });
+
+    const row = doc.createElement('div');
+    row.className = 'setting-item';
+    const ctl = doc.createElement('div');
+    ctl.className = 'setting-item-control';
+    const cancel = doc.createElement('button');
+    cancel.textContent = this.opts.cancelLabel || '取消';
+    cancel.addEventListener('click', () => this.close());
+    const ok = doc.createElement('button');
+    ok.className = 'mod-cta';
+    ok.textContent = this.opts.confirmLabel || '确定';
+    ok.addEventListener('click', () => {
+      this._confirmed = true;
+      this.close();
+    });
+    ctl.appendChild(cancel);
+    ctl.appendChild(ok);
+    row.appendChild(ctl);
+    content.appendChild(row);
+  }
+
+  onClose() {
+    try { if (this.contentEl) this.contentEl.textContent = ''; } catch (e) { /* 忽略 */ }
+    if (this._confirmed && this.opts.confirm) {
+      try {
+        const r = this.opts.confirm();
+        if (r && typeof r.catch === 'function') r.catch(() => {});
+      } catch (e) { /* 忽略 */ }
+    }
+  }
+}
+
 /** 纯函数导出，供测试直接校验日期解析 / 路径格式化。 */
 PengeTableMinus.__test = {
   weekdayOfHeader, parseDateAnchor, dateStamp, isoOfStamp, weekdayOfStamp,
   formatDailyDate, compileAnchorFormat, previewAnchorFormat, DEFAULT_ANCHOR_FORMATS,
   compileWeekdayFormat, previewWeekdayFormat, DEFAULT_WEEKDAY_FORMATS,
-  noteHeadings, nextHeadingNumber, validQuickLinkText, quickLinkText, QUICK_LINK_ITEM,
+  noteHeadings, nextHeadingNumber, validQuickLinkText, quickLinkText, nativeLinkKind,
+  parseLinksInLine, findLinkAt, findLinkInContent, replaceLinkInContent, removeHeadingBlock,
+  removeHeadingAndUnlink, findSameLinkInContent, plainHint, sameVaultPath, domLinkHint,
+  LINK_MENU_TITLE, LINK_MENU_ICON, LINK_NOTE_ITEM, LINK_EXTERNAL_ITEM, NATIVE_LINK_SECTION,
+  QUICK_LINK_ITEM, LINK_CANCEL_ITEM,
 };
 
 module.exports = PengeTableMinus;

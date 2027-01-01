@@ -6,7 +6,7 @@
 const path = require('node:path');
 const Module = require('node:module');
 
-const calls = { commands: 0, settingsTabs: 0, processors: [], notices: [], modals: [], settings: [], events: {} };
+const calls = { commands: 0, settingsTabs: 0, processors: [], notices: [], modals: [], settings: [], events: {}, domEvents: [] };
 
 class PluginStub {
   constructor(app, manifest) { this.app = app; this.manifest = manifest; this._events = []; this._data = null; }
@@ -14,7 +14,7 @@ class PluginStub {
   addSettingTab(tab) { calls.settingsTabs++; this._settingTab = tab; }
   registerMarkdownPostProcessor(fn) { calls.processors.push(fn); }
   registerEvent(e) { this._events.push(e); }
-  registerDomEvent() {}
+  registerDomEvent(el, type, fn, opts) { calls.domEvents.push({ el, type, fn, opts }); }
   async loadData() { return this._data; }
   async saveData(d) { this._data = JSON.parse(JSON.stringify(d)); }
 }
@@ -342,6 +342,7 @@ function makeApp(initialText, opts) {
   const activated = [];
   const createdFolders = [];
   const createdFiles = [];
+  const deleted = [];
   const leaves = o.leaves || [];
   const file = { path: o.path || 'note.md', data: initialText };
   const files = new Map();
@@ -389,6 +390,7 @@ function makeApp(initialText, opts) {
     activated,
     createdFolders,
     createdFiles,
+    deleted,
     files,
     editor,
     setSel: (s, f, t) => {
@@ -444,6 +446,12 @@ function makeApp(initialText, opts) {
           createdFiles.push(p);
           files.set(p, f);
           return f;
+        },
+        getMarkdownFiles: () => [...files.values()].filter((f) => f && typeof f.path === 'string' && /\.md$/i.test(f.path)),
+        trash: async (f) => {
+          const p = f && f.path;
+          deleted.push(p);
+          if (p) files.delete(p);
         },
         on: () => ({ unsubscribe() {} }),
         process: async (f, fn) => { text = fn(text); },
@@ -1422,20 +1430,30 @@ async function run() {
       getCursor: () => cursor,
     };
   };
-  const fireMenu = (sel, from, to, anchorNode, view) => {
-    const items = [];
+  const makeMenuItemStub = (spec) => {
+    const it = {
+      title: '', icon: '', section: '', cb: null,
+      setTitle(v) { this.title = v; return this; },
+      setIcon(v) { this.icon = v; return this; },
+      setSection(v) { this.section = v; return this; },
+      onClick(fn) { this.cb = fn; return this; },
+    };
+    if (spec) Object.assign(it, spec);
+    return it;
+  };
+  const fireMenuFull = (sel, from, to, anchorNode, view, natives) => {
+    const items = (natives || []).slice();
+    const submenus = {};
     const menu = {
+      items,
+      submenus,
       addItem: (cb) => {
-        const it = {
-          title: '', icon: '', cb: null,
-          setTitle(v) { this.title = v; return this; },
-          setIcon(v) { this.icon = v; return this; },
-          onClick(fn) { this.cb = fn; return this; },
-        };
+        const it = makeMenuItemStub();
         cb(it);
         items.push(it);
         return it;
       },
+      setSectionSubmenu: (section, cfg) => { submenus[section] = cfg; return menu; },
     };
     const ed = Object.assign({}, qlEnvBridge.editor, {
       getSelection: () => sel,
@@ -1445,8 +1463,10 @@ async function run() {
     doc.__sel = { anchorNode };
     try { menuHandlers.forEach((h) => h(menu, ed, view || { contentEl: doc.body })); }
     finally { doc.__sel = null; }
-    return items;
+    return { menu, items, submenus };
   };
+  const fireMenu = (sel, from, to, anchorNode, view, natives) =>
+    fireMenuFull(sel, from, to, anchorNode, view, natives).items;
   let qlEnvBridge = null;
 
   const qlEnv = makeApp(monthText, {
@@ -1471,7 +1491,7 @@ async function run() {
   const qlFrom = { line: 2, ch: 4 };
   const qlTo = { line: 2, ch: 4 + 'Paper2D和Spine对比'.length };
   const qlItems = fireMenu('Paper2D和Spine对比', qlFrom, qlTo, qlNode);
-  ok('QL3 框选文字右键出现「快速链接到笔记」', qlItems.length === 1 && qlItems[0].title === '快速链接到笔记', qlItems.map((x) => x.title));
+  ok('QL3 框选文字右键出现「新增快速链接」', qlItems.length === 1 && qlItems[0].title === '新增快速链接' && qlItems[0].section === 'selection-link', qlItems.map((x) => [x.title, x.section]));
   const qlModalsBefore = calls.modals.length;
   await qlItems[0].cb();
   ok('QL4 命中已有标题：生成标题链接，不改日记、不弹窗、不跳转',
@@ -1538,15 +1558,17 @@ async function run() {
     { created: qlEnv3.createdFiles, daily: qlEnv3.files.get(dailyPath) });
 
   // 负向：非表格格 / 空选区 / 已在双链中 / 关闭开关 → 不出现菜单项
-  ok('QL7a 空选区 / 非法字符不出现菜单项',
+  qlEnv3.setText(monthText);
+  ok('QL7a 空选区 / 非法字符不出现新增菜单项',
     fireMenu('', qlFrom, qlTo, qlNode3).length === 0 &&
     fireMenu('a|b', qlFrom, qlTo, qlNode3).length === 0);
   ok('QL7b 非日期格不出现菜单项',
     fireMenu('Paper2D和Spine对比', qlFrom, qlTo, doc.createTextNode('x')).length === 0);
-  ok('QL7c 已在双链里的文字不重复套壳',
+  ok('QL7c 已在双链里的文字不再出现新增快速链接，改为出现「取消链接」',
     (() => {
       qlEnv3.setText('| | 三 |\n| --- | --- |\n| - [[20261230\\|x]] | |\n');
-      return fireMenu('x', { line: 2, ch: 6 }, { line: 2, ch: 7 }, qlNode3).length === 0;
+      const its = fireMenu('x', { line: 2, ch: 6 }, { line: 2, ch: 7 }, qlNode3);
+      return its.length === 1 && its[0].title === '取消链接';
     })());
   qlPlugin3.settings.quickLink = false;
   qlEnv3.setText(monthText);
@@ -1576,6 +1598,802 @@ async function run() {
         T.validQuickLinkText('a|b') === false &&
         T.validQuickLinkText('') === false;
     })());
+
+  /* ---- 右键「万联」：把原生新增链接 / 新增外部链接与快速链接收进一个入口 ---- */
+  const nativeNoteSpec = () => makeMenuItemStub({ title: '新增链接', icon: 'lucide-link', section: 'selection-link', cb: () => {} });
+  const nativeExtSpec = () => makeMenuItemStub({ title: '新增外部链接', icon: 'lucide-external-link', section: 'selection-link', cb: () => {} });
+
+  // 非表格场景：即使快速链接不可用，原生两项也要被收进「万联」并改名
+  qlPlugin3.settings.quickLink = false;
+  const w1 = fireMenuFull('随便选一段', { line: 1, ch: 0 }, { line: 1, ch: 4 }, doc.createTextNode('x'), null,
+    [nativeNoteSpec(), nativeExtSpec()]);
+  ok('W1 原生两项收进「万联」子菜单并改名，顶层不再露出',
+    w1.submenus['selection-link'] &&
+    w1.submenus['selection-link'].title === T.LINK_MENU_TITLE &&
+    w1.submenus['selection-link'].icon === T.LINK_MENU_ICON &&
+    w1.items.length === 2 &&
+    w1.items[0].title === '新增笔记链接' && w1.items[1].title === '新增外部链接' &&
+    w1.items.every((x) => x.section === 'selection-link') &&
+    typeof w1.items[0].cb === 'function' && typeof w1.items[1].cb === 'function',
+    { sub: w1.submenus, items: w1.items.map((x) => [x.title, x.section]) });
+  qlPlugin3.settings.quickLink = true;
+
+  // 月记表格日期格：新增快速链接并入同一子菜单
+  qlEnvBridge = qlEnv3;
+  const w2 = fireMenuFull('Paper2D和Spine对比', qlFrom, qlTo, qlNode3, null,
+    [nativeNoteSpec(), nativeExtSpec()]);
+  ok('W2 表格日期格：新增快速链接并入同一「万链」子菜单（三项同一分区）',
+    w2.submenus['selection-link'] && w2.submenus['selection-link'].title === '万链' &&
+    w2.items.length === 3 &&
+    w2.items[0].title === '新增笔记链接' && w2.items[1].title === '新增外部链接' &&
+    w2.items[2].title === '新增快速链接' && w2.items[2].icon === 'link' &&
+    w2.items.every((x) => x.section === 'selection-link'),
+    w2.items.map((x) => [x.title, x.section, x.icon]));
+  await w2.items[2].cb();
+  ok('W2b 子菜单里的新增快速链接行为不变',
+    qlEnv3.getText().includes('[[20261230# 1. Paper2D和Spine对比\\|Paper2D和Spine对比]]'),
+    qlEnv3.getText());
+
+  // 无原生项、但快速链接可用：单独成「万链」子菜单
+  qlEnv3.setText(monthText);
+  const w3 = fireMenuFull('Paper2D和Spine对比', qlFrom, qlTo, qlNode3, null, []);
+  ok('W3 仅快速链接可用时也挂在「万链」子菜单下',
+    w3.submenus['selection-link'] && w3.submenus['selection-link'].title === '万链' &&
+    w3.items.length === 1 && w3.items[0].title === '新增快速链接' && w3.items[0].section === 'selection-link',
+    { sub: w3.submenus, items: w3.items.map((x) => [x.title, x.section]) });
+
+  // 无原生项且非日期格：不碰菜单
+  const w4 = fireMenuFull('普通文字', { line: 0, ch: 0 }, { line: 0, ch: 4 }, doc.createTextNode('y'), null, []);
+  ok('W4 没有链接可收时不添加万联、不设子菜单',
+    w4.items.length === 0 && Object.keys(w4.submenus).length === 0);
+
+  // 纯函数：识别原生链接项
+  ok('W5 nativeLinkKind 按图标（含 DOM）/标题识别原生两项', (() => {
+    const svgOf = (cls) => ({ querySelector: () => ({ classList: cls }) });
+    return T.nativeLinkKind({ icon: 'lucide-link' }) === 'note' &&
+      T.nativeLinkKind({ icon: 'lucide-external-link' }) === 'external' &&
+      T.nativeLinkKind({ iconEl: svgOf(['svg-icon', 'lucide-external-link']) }) === 'external' &&
+      T.nativeLinkKind({ iconEl: svgOf(['svg-icon', 'lucide-link']) }) === 'note' &&
+      T.nativeLinkKind({ title: 'Add external link' }) === 'external' &&
+      T.nativeLinkKind({ titleEl: { textContent: '新增链接' } }) === 'note' &&
+      T.nativeLinkKind({}) === '';
+  })());
+
+  // 图标认不出时按出现顺序补位；旧接口无 setSectionSubmenu 时不报错
+  qlPlugin3.settings.quickLink = false;
+  const w6Items = [
+    makeMenuItemStub({ title: 'AAA', section: 'selection-link' }),
+    makeMenuItemStub({ title: 'BBB', section: 'selection-link' }),
+  ];
+  const w6Menu = {
+    items: w6Items,
+    addItem(cb) { const it = makeMenuItemStub(); cb(it); w6Items.push(it); return it; },
+  };
+  doc.__sel = { anchorNode: qlNode3 };
+  try { menuHandlers.forEach((h) => h(w6Menu, qlEnvBridge.editor, { contentEl: doc.body })); }
+  finally { doc.__sel = null; }
+  qlPlugin3.settings.quickLink = true;
+  ok('W6 无图标时按顺序补位为笔记/外部链接；无 setSectionSubmenu 不报错',
+    w6Menu.items[0].title === '新增笔记链接' && w6Menu.items[1].title === '新增外部链接');
+
+  /* ---- 右键停在已有链接上：万链 → 取消链接 ---- */
+  const tick = () => new Promise((r) => setTimeout(r, 8));
+  const mkLinkEnv = async (text, extra) => {
+    const env = makeApp(text, Object.assign({
+      path: 'Journal/2026/202612/202612.md',
+      dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+    }, extra || {}));
+    qlEnvBridge = env;
+    calls.events['editor-menu'] = [];
+    const plug = new Ptm(env.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+    await plug.onload();
+    menuHandlers = calls.events['editor-menu'] || [];
+    return { env, plugin: plug };
+  };
+  const posOfInText = (text, sub, nth) => {
+    const lines = String(text).split('\n');
+    let seen = 0;
+    for (let li = 0; li < lines.length; li++) {
+      let idx = -1;
+      while ((idx = lines[li].indexOf(sub, idx + 1)) >= 0) {
+        if (seedMatch(seen, nth)) return { line: li, ch: idx };
+        seen++;
+      }
+    }
+    return { line: 0, ch: 0 };
+  };
+  const seedMatch = (seen, nth) => (nth === undefined ? seen === 0 : seen === nth);
+  const modalButtons = (m) => m.contentEl.querySelectorAll('button');
+
+  // X1 笔记链接目标不存在：直接取消链接，不弹窗；原生两项被移除，万链只剩取消链接
+  {
+    const text = '看 [[缺失笔记]] 这里\n';
+    const { env } = await mkLinkEnv(text);
+    const pos = posOfInText(text, '缺失笔记');
+    const before = calls.modals.length;
+    const menu = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, [nativeNoteSpec(), nativeExtSpec()]);
+    ok('X1a 停在笔记链接上右键：万链只剩「取消链接」，原生两项被移除',
+      menu.submenus['selection-link'] && menu.submenus['selection-link'].title === '万链' &&
+      menu.items.length === 1 && menu.items[0].title === '取消链接' &&
+      menu.items[0].section === 'selection-link' && typeof menu.items[0].cb === 'function',
+      menu.items.map((x) => [x.title, x.section]));
+    await menu.items[0].cb();
+    ok('X1b 目标笔记不存在：直接取消链接为原始文字，不弹窗',
+      env.getText() === '看 缺失笔记 这里\n' && calls.modals.length === before,
+      { text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // X2 笔记链接目标存在：弹窗只能「都保留 / 都删除」
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const text = '看 [[20261230|今日]] 这里\n';
+    const { env } = await mkLinkEnv(text, { existing: [{ path: daily, data: '# 日记\n' }] });
+    const pos = posOfInText(text, '今日');
+    const before = calls.modals.length;
+    const m1 = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, []);
+    await m1.items[0].cb();
+    const modal1 = calls.modals[calls.modals.length - 1];
+    const btns1 = modal1 ? modalButtons(modal1) : [];
+    const t1 = modal1 ? modal1.contentEl.textContent : '';
+    ok('X2a 目标笔记存在：弹出都保留 / 都删除确认框，并带上笔记路径',
+      calls.modals.length === before + 1 && t1.includes('20261230') &&
+      btns1.length === 2 && btns1[0].textContent === '都保留' && btns1[1].textContent === '都删除',
+      { title: t1, btns: btns1.map((b) => b.textContent) });
+    btns1[0].fire('click');
+    await tick();
+    ok('X2b 点「都保留」：链接与笔记文件都原样保留',
+      env.getText() === text && env.files.has(daily) && env.deleted.length === 0,
+      { text: env.getText(), deleted: env.deleted });
+
+    const m2 = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, []);
+    await m2.items[0].cb();
+    const modal2 = calls.modals[calls.modals.length - 1];
+    modalButtons(modal2)[1].fire('click');
+    await tick();
+    ok('X2c 点「都删除」：链接还原为文字，笔记文件一并删除',
+      env.getText() === '看 今日 这里\n' && !env.files.has(daily) && env.deleted.includes(daily),
+      { text: env.getText(), deleted: env.deleted });
+  }
+
+  // X3 外部链接：弹窗带上外部链接地址；取消不动，确定后还原文字
+  {
+    const text = '看 [百度](https://baidu.com/a) 这里\n';
+    const { env } = await mkLinkEnv(text);
+    const pos = posOfInText(text, '百度');
+    const before = calls.modals.length;
+    const m1 = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, [nativeNoteSpec(), nativeExtSpec()]);
+    ok('X3a 停在外链上右键：万链只剩「取消链接」',
+      m1.items.length === 1 && m1.items[0].title === '取消链接' && m1.submenus['selection-link'].title === '万链',
+      m1.items.map((x) => x.title));
+    await m1.items[0].cb();
+    const modal1 = calls.modals[calls.modals.length - 1];
+    const t1 = modal1 ? modal1.contentEl.textContent : '';
+    ok('X3b 外链确认框提示地址会丢失并显示链接地址',
+      calls.modals.length === before + 1 && t1.includes('外部链接地址会丢失') && t1.includes('https://baidu.com/a'),
+      t1);
+    modalButtons(modal1)[0].fire('click');
+    await tick();
+    ok('X3c 点取消：链接保持原样', env.getText() === text, env.getText());
+
+    const m2 = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, []);
+    await m2.items[0].cb();
+    modalButtons(calls.modals[calls.modals.length - 1])[1].fire('click');
+    await tick();
+    ok('X3d 点确定：外链还原为原始文字', env.getText() === '看 百度 这里\n', env.getText());
+  }
+
+  // X4 外部链接没有地址：直接取消链接，不弹窗
+  {
+    const text = '看 [无址]() 这里\n';
+    const { env } = await mkLinkEnv(text);
+    const pos = posOfInText(text, '无址');
+    const before = calls.modals.length;
+    const m = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, []);
+    await m.items[0].cb();
+    ok('X4 外链地址为空：直接还原文字，不弹窗',
+      env.getText() === '看 无址 这里\n' && calls.modals.length === before,
+      { text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // X5 快速链接：目标标题下无正文 → 直接删标题、下方标题序号前移、链接还原
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const dailyData = '# 1. 别的\n# 2. Paper2D和Spine对比\n# 3. 其他\n';
+    const text = '| | 三 |\n| --- | --- |\n| - [[20261230# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkLinkEnv(text, { existing: [{ path: daily, data: dailyData }] });
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    doc.body.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const node = doc.createTextNode('Paper2D和Spine对比');
+    td.appendChild(node);
+    const line = text.split('\n')[2];
+    const ch = line.indexOf('Paper2D和Spine对比', line.indexOf('\\|') + 2);
+    const pos = { line: 2, ch };
+    const before = calls.modals.length;
+    const m = fireMenuFull('Paper2D和Spine对比', pos, pos, node, null, [nativeNoteSpec(), nativeExtSpec()]);
+    ok('X5a 停在快速链接上右键：万链只剩「取消链接」',
+      m.items.length === 1 && m.items[0].title === '取消链接' && m.submenus['selection-link'].title === '万链',
+      m.items.map((x) => x.title));
+    await m.items[0].cb();
+    await tick();
+    ok('X5b 标题下无正文：直接删标题、重排下方序号、链接还原为文字，不弹窗',
+      calls.modals.length === before &&
+      env.files.get(daily).data === '# 1. 别的\n# 2. 其他\n' &&
+      env.getText() === '| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n',
+      { daily: env.files.get(daily).data, text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // X6 快速链接：目标标题下有正文 → 先弹窗确认；取消不动，确定后删标题块并还原链接
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const dailyData = '# 1. 别的\n# 2. Paper2D和Spine对比\n正文一\n正文二\n\n# 3. 其他\n';
+    const text = '| | 三 |\n| --- | --- |\n| - [[20261230# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkLinkEnv(text, { existing: [{ path: daily, data: dailyData }] });
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    doc.body.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const node = doc.createTextNode('Paper2D和Spine对比');
+    td.appendChild(node);
+    const line = text.split('\n')[2];
+    const pos = { line: 2, ch: line.indexOf('Paper2D和Spine对比', line.indexOf('\\|') + 2) };
+
+    const m1 = fireMenuFull('Paper2D和Spine对比', pos, pos, node, null, []);
+    await m1.items[0].cb();
+    const modal1 = calls.modals[calls.modals.length - 1];
+    const t1 = modal1 ? modal1.contentEl.textContent : '';
+    ok('X6a 标题下有正文：弹出确认框提示正文会一起删除',
+      modal1 && t1.includes('正文') && env.files.get(daily).data === dailyData && env.getText() === text,
+      t1);
+    modalButtons(modal1)[0].fire('click');
+    await tick();
+    ok('X6b 点取消：标题、正文与链接都不变',
+      env.files.get(daily).data === dailyData && env.getText() === text,
+      { daily: env.files.get(daily).data, text: env.getText() });
+
+    const m2 = fireMenuFull('Paper2D和Spine对比', pos, pos, node, null, []);
+    await m2.items[0].cb();
+    modalButtons(calls.modals[calls.modals.length - 1])[1].fire('click');
+    await tick();
+    ok('X6c 点确定：删除标题与正文、重排下方序号、链接还原',
+      env.files.get(daily).data === '# 1. 别的\n# 2. 其他\n' &&
+      env.getText() === '| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n',
+      { daily: env.files.get(daily).data, text: env.getText() });
+  }
+
+  // X7 纯函数：链接解析 / 移除标题块
+  ok('X7a parseLinksInLine 识别双链（含表格转义竖线）、外链，跳过图片与嵌入',
+    (() => {
+      const ls = T.parseLinksInLine('a [[20261230# 1. 标题\\|显示]] b [百度](https://x.y) ![[图.png]] ![img](a.png)');
+      return ls.length === 2 &&
+        ls[0].kind === 'wiki' && ls[0].note === '20261230' && ls[0].anchor === ' 1. 标题' &&
+        ls[0].label === '显示' && ls[0].display === '显示' &&
+        ls[1].kind === 'external' && ls[1].label === '百度' && ls[1].url === 'https://x.y';
+    })());
+  ok('X7b findLinkAt 按光标与选区判断命中的链接',
+    (() => {
+      const line = 'x [[A|B]] y [T](u) z';
+      const iA = line.indexOf('[[A|B]]');
+      const iExt = line.indexOf('[T]');
+      return T.findLinkAt(line, 0) === null &&
+        T.findLinkAt(line, iA + 1) && T.findLinkAt(line, iA + 1).target === 'A|B'.split('|')[0] &&
+        T.findLinkAt(line, iA - 1) === null &&
+        T.findLinkAt(line, iExt + 1).kind === 'external' &&
+        T.findLinkAt(line, 0, iA + 2, iA + 3) !== null &&
+        T.findLinkAt(line, iExt).kind === 'external' &&
+        T.findLinkAt(line, iExt + 6) === null;
+    })());
+  ok('X7c removeHeadingBlock 无正文只删标题并重排；有正文整块删；找不到标题返回 ok=false',
+    (() => {
+      const a = T.removeHeadingBlock('# 1. 甲\n# 2. 乙\n# 3. 丙\n', ' 2. 乙');
+      const b = T.removeHeadingBlock('# 1. 甲\n正文\n## 子标题\n# 2. 乙\n', '1. 甲');
+      const c = T.removeHeadingBlock('# 1. 甲\n', '不存在');
+      return a.ok && !a.hadBody && a.text === '# 1. 甲\n# 2. 丙\n' &&
+        b.ok && b.hadBody && b.text === '# 1. 乙\n' &&
+        c.ok === false;
+    })());
+
+  // X8 没有选区、光标也不在链接上：直接右键点在链接文字上，仍靠鼠标位置识别并出现「万链 → 取消链接」
+  {
+    const text = '看 [[缺失笔记]] 这里\n';
+    const { env, plugin } = await mkLinkEnv(text);
+    env.editor.posAtMouse = (ev) => ({ line: ev.line, ch: ev.ch });
+    env.editor.getClickableTokenAt = (pos) => ({
+      type: 'internal-link', start: { line: pos.line, ch: 2 }, end: { line: pos.line, ch: 12 },
+    });
+    const target = doc.createElement('span');
+    doc.body.appendChild(target);
+    plugin._lastContextMenu = { ev: { target, clientX: 1, clientY: 1, line: 0, ch: 4 }, t: Date.now() };
+    const zero = { line: 0, ch: 0 };
+    const before = calls.modals.length;
+    const m = fireMenuFull('', zero, zero, doc.createTextNode('x'), null, [nativeNoteSpec(), nativeExtSpec()]);
+    ok('X8a 无选区直接右键链接文字：光标在别处也能出现万链 → 取消链接',
+      m.submenus['selection-link'] && m.submenus['selection-link'].title === '万链' &&
+      m.items.length === 1 && m.items[0].title === '取消链接',
+      { items: m.items.map((x) => x.title), sub: m.submenus });
+    await m.items[0].cb();
+    ok('X8b 点击后链接还原为文字', env.getText() === '看 缺失笔记 这里\n' && calls.modals.length === before, env.getText());
+
+    // 右键点在非链接处：不误把旧光标位置（仍在链接上）当成取消链接
+    const text2 = '看 [[缺失笔记]] 这里\n';
+    const e2 = await mkLinkEnv(text2);
+    e2.env.editor.posAtMouse = () => ({ line: 0, ch: 0 });
+    e2.env.editor.getClickableTokenAt = () => null;
+    const target2 = doc.createElement('span');
+    doc.body.appendChild(target2);
+    e2.plugin._lastContextMenu = { ev: { target: target2, clientX: 1, clientY: 1 }, t: Date.now() };
+    const m2 = fireMenuFull('', { line: 0, ch: 5 }, { line: 0, ch: 5 }, doc.createTextNode('x'), null, []);
+    ok('X8c 右键点在普通文字上：不出取消链接（旧光标不兜底）', m2.items.length === 0, m2.items.map((x) => x.title));
+  }
+
+  // X9 表格日期格里没有选区：直接右键快速链接文字，仍能识别为快速链接并清理标题
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const dailyData = '# 1. 别的\n# 2. Paper2D和Spine对比\n# 3. 其他\n';
+    const text = '| | 三 |\n| --- | --- |\n| - [[20261230# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkLinkEnv(text, { existing: [{ path: daily, data: dailyData }] });
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    doc.body.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const target = doc.createElement('span');
+    td.appendChild(target);
+    const line = text.split('\n')[2];
+    const linkStart = line.indexOf('[[');
+    const linkEnd = line.indexOf(']]') + 2;
+    env.editor.posAtMouse = () => ({ line: 2, ch: linkStart + 3 });
+    env.editor.getClickableTokenAt = () => ({
+      type: 'internal-link', start: { line: 2, ch: linkStart }, end: { line: 2, ch: linkEnd },
+    });
+    plugin._lastContextMenu = { ev: { target, clientX: 1, clientY: 1 }, t: Date.now() };
+    const zero = { line: 0, ch: 0 };
+    const before = calls.modals.length;
+    const m = fireMenuFull('', zero, zero, doc.createTextNode('x'), null, []);
+    ok('X9a 日期格里无选区右键快速链接：识别为快速链接并只给取消链接',
+      m.items.length === 1 && m.items[0].title === '取消链接' && m.submenus['selection-link'].title === '万链',
+      m.items.map((x) => x.title));
+    await m.items[0].cb();
+    await tick();
+    ok('X9b 点击后按快速链接流程：无正文直接删标题、下方标题序号前移、链接还原',
+      calls.modals.length === before &&
+      env.files.get(daily).data === '# 1. 别的\n# 2. 其他\n' &&
+      env.getText() === '| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n',
+      { daily: env.files.get(daily).data, text: env.getText() });
+  }
+
+  // X10 带锚点的笔记链接（不在日期格里）：按「笔记」而不是「笔记#标题」找目标
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const text = '看 [[20261230# 1. 小节|文字]] 这里\n';
+    const { env } = await mkLinkEnv(text, { existing: [{ path: daily, data: '# 1. 小节\n' }] });
+    const pos = posOfInText(text, '文字');
+    const before = calls.modals.length;
+    const m = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, []);
+    await m.items[0].cb();
+    const modal = calls.modals[calls.modals.length - 1];
+    ok('X10a 带锚点笔记链接：认到对应笔记，弹出都保留 / 都删除',
+      calls.modals.length === before + 1 && !!modal &&
+      modal.contentEl.textContent.includes('20261230') &&
+      modal.contentEl.textContent.includes('存在对应的笔记'),
+      { text: modal ? modal.contentEl.textContent : '', modals: calls.modals.length - before });
+    modalButtons(modal)[0].fire('click');
+    await tick();
+    ok('X10b 点都保留：链接与笔记都不动',
+      env.getText() === text && env.files.has(daily), env.getText());
+  }
+
+  // X11 笔记链接指向当前笔记本身：只能取消链接，不删当前笔记
+  {
+    const text = '看 [[202612]] 这里\n';
+    const { env } = await mkLinkEnv(text);
+    const pos = posOfInText(text, '202612');
+    const before = calls.modals.length;
+    const m = fireMenuFull('', pos, pos, doc.createTextNode('x'), null, []);
+    await m.items[0].cb();
+    const modal = calls.modals[calls.modals.length - 1];
+    const btns = modal ? modalButtons(modal) : [];
+    ok('X11a 自链接：提示指向当前笔记，只给「取消链接」，不提供都删除',
+      calls.modals.length === before + 1 && !!modal &&
+      modal.contentEl.textContent.includes('当前笔记本身') &&
+      btns.length === 2 && btns[0].textContent === '取消' && btns[1].textContent === '取消链接' &&
+      !modal.contentEl.textContent.includes('都删除'),
+      { text: modal ? modal.contentEl.textContent : '', btns: btns.map((b) => b.textContent) });
+    btns[1].fire('click');
+    await tick();
+    ok('X11b 确认后只还原链接，当前笔记文件仍在',
+      env.getText() === '看 202612 这里\n' && env.deleted.length === 0 &&
+      env.files.has('Journal/2026/202612/202612.md'),
+      { text: env.getText(), deleted: env.deleted });
+  }
+
+  // X12 快速链接与表格在同一篇笔记里：删标题 + 重排下方序号 + 还原链接一步完成
+  {
+    const cur = 'Journal/2026/202612/202612.md';
+    const text = '# 1. 别的\n# 2. Paper2D和Spine对比\n# 3. 其他\n\n| | 三 |\n| --- | --- |\n| - [[202612# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkLinkEnv(text);
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    doc.body.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const node = doc.createTextNode('Paper2D和Spine对比');
+    td.appendChild(node);
+    const li = 6;
+    const line = text.split('\n')[li];
+    const lk = T.parseLinksInLine(line)[0];
+    const pos = { line: li, ch: lk.start + 3 };
+    const before = calls.modals.length;
+    const m = fireMenuFull('Paper2D和Spine对比', pos, pos, node, null, []);
+    ok('X12a 同一篇笔记里的快速链接：万链只给「取消链接」',
+      m.items.length === 1 && m.items[0].title === '取消链接', m.items.map((x) => x.title));
+    await m.items[0].cb();
+    await tick();
+    ok('X12b 同一篇笔记内取消快速链接（无正文）：删标题、重排下方序号、还原链接一次完成',
+      calls.modals.length === before &&
+      env.getText() === '# 1. 别的\n# 2. 其他\n\n| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n' &&
+      env.files.has(cur),
+      { text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // X13 同一篇笔记内快速链接：标题下有正文 → 先弹窗确认，确定后删标题块并还原链接
+  {
+    const text = '# 1. 别的\n# 2. Paper2D和Spine对比\n正文一\n\n# 3. 其他\n\n| | 三 |\n| --- | --- |\n| - [[202612# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkLinkEnv(text);
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    doc.body.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const node = doc.createTextNode('Paper2D和Spine对比');
+    td.appendChild(node);
+    const li = 8;
+    const line = text.split('\n')[li];
+    const lk = T.parseLinksInLine(line)[0];
+    const pos = { line: li, ch: lk.start + 3 };
+    const before = calls.modals.length;
+    const m = fireMenuFull('Paper2D和Spine对比', pos, pos, node, null, []);
+    await m.items[0].cb();
+    const modal = calls.modals[calls.modals.length - 1];
+    ok('X13a 同一篇笔记内：标题下有正文先弹窗，未确认前文本不变',
+      calls.modals.length === before + 1 && !!modal &&
+      modal.contentEl.textContent.includes('正文') && env.getText() === text,
+      modal ? modal.contentEl.textContent : '');
+    modalButtons(modal)[1].fire('click');
+    await tick();
+    ok('X13b 点确定：删标题与正文、重排下方序号、还原链接',
+      env.getText() === '# 1. 别的\n# 2. 其他\n\n| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n',
+      env.getText());
+  }
+
+  /* ---- 渲染态链接右键：阅读视图 / Live Preview 已渲染表格走 link-menu / url-menu ---- */
+  const rtick = () => new Promise((r) => setTimeout(r, 8));
+  const mkRenderedEnv = async (text, extra) => {
+    const env = makeApp(text, Object.assign({
+      path: 'Journal/2026/202612/202612.md',
+      dailyConfig: { folder: 'Journal', format: 'YYYY/YYYYMM/YYYYMMDD' },
+    }, extra || {}));
+    calls.events['editor-menu'] = [];
+    calls.events['link-menu'] = [];
+    calls.events['url-menu'] = [];
+    const plug = new Ptm(env.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+    await plug.onload();
+    return { env, plugin: plug };
+  };
+  const renderedWrap = () => {
+    const wrap = doc.createElement('div');
+    wrap.className = 'markdown-preview-view markdown-rendered';
+    doc.body.appendChild(wrap);
+    return wrap;
+  };
+  const renderedTarget = (host) => {
+    const holder = host || renderedWrap();
+    const span = doc.createElement('span');
+    holder.appendChild(span);
+    return span;
+  };
+  const fireRendered = (plugin, evName, args, target) => {
+    const items = [];
+    const submenus = {};
+    const menu = {
+      items, submenus,
+      addItem: (cb) => { const it = makeMenuItemStub(); cb(it); items.push(it); return it; },
+      setSectionSubmenu: (section, cfg) => { submenus[section] = cfg; return menu; },
+    };
+    plugin._lastContextMenu = { ev: { target }, t: Date.now() };
+    (calls.events[evName] || []).forEach((h) => h(menu, ...args));
+    return { menu, items, submenus };
+  };
+  ok('Y0 注册了 link-menu / url-menu 监听',
+    (calls.events['link-menu'] || []).length >= 1 && (calls.events['url-menu'] || []).length >= 1);
+
+  // Y1 渲染态笔记链接（目标笔记不存在）：万链 → 取消链接，直接还原
+  {
+    const text = '看 [[缺失笔记]] 这里\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const span = renderedTarget();
+    const before = calls.modals.length;
+    const r = fireRendered(plugin, 'link-menu', ['缺失笔记', env.app.workspace.getActiveFile().path, null, 'preview'], span);
+    ok('Y1a 渲染态停在笔记链接上右键：出现「万链 → 取消链接」',
+      r.submenus['selection-link'] && r.submenus['selection-link'].title === '万链' &&
+      r.items.length === 1 && r.items[0].title === '取消链接' && r.items[0].section === 'selection-link' &&
+      typeof r.items[0].cb === 'function',
+      r.items.map((x) => [x.title, x.section]));
+    await r.items[0].cb();
+    ok('Y1b 目标笔记不存在：直接取消链接为原始文字，不弹窗',
+      env.getText() === '看 缺失笔记 这里\n' && calls.modals.length === before,
+      { text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // Y2 渲染态笔记链接（目标笔记存在）：弹窗只给都保留 / 都删除
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const text = '看 [[20261230|今日]] 这里\n';
+    const { env, plugin } = await mkRenderedEnv(text, { existing: [{ path: daily, data: '# 日记\n' }] });
+    const span = renderedTarget();
+    const before = calls.modals.length;
+    const r1 = fireRendered(plugin, 'link-menu', ['20261230', env.app.workspace.getActiveFile().path, null, 'preview'], span);
+    await r1.items[0].cb();
+    const m1 = calls.modals[calls.modals.length - 1];
+    const btns1 = modalButtons(m1);
+    ok('Y2a 目标笔记存在：渲染态同样弹出都保留 / 都删除',
+      calls.modals.length === before + 1 && m1.contentEl.textContent.includes('20261230') &&
+      btns1.length === 2 && btns1[0].textContent === '都保留' && btns1[1].textContent === '都删除',
+      btns1.map((b) => b.textContent));
+    btns1[1].fire('click');
+    await rtick();
+    ok('Y2b 点「都删除」：渲染态链接还原为文字并删掉笔记文件',
+      env.getText() === '看 今日 这里\n' && !env.files.has(daily) && env.deleted.includes(daily),
+      { text: env.getText(), deleted: env.deleted });
+  }
+
+  // Y3 渲染态月记表格日期格：快速链接走快速链接流程
+  {
+    const daily = 'Journal/2026/202612/20261230.md';
+    const dailyData = '# 1. 别的\n# 2. Paper2D和Spine对比\n# 3. 其他\n';
+    const text = '| | 三 |\n| --- | --- |\n| - [[20261230# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkRenderedEnv(text, { existing: [{ path: daily, data: dailyData }] });
+    const wrap = renderedWrap();
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    wrap.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const span = doc.createElement('span');
+    td.appendChild(span);
+    const before = calls.modals.length;
+    const r = fireRendered(plugin, 'link-menu',
+      ['20261230# 2. Paper2D和Spine对比', env.app.workspace.getActiveFile().path, null, 'preview'], span);
+    ok('Y3a 渲染态日期格停在快速链接上右键：只给「万链 → 取消链接」',
+      r.submenus['selection-link'].title === '万链' && r.items.length === 1 && r.items[0].title === '取消链接',
+      r.items.map((x) => x.title));
+    await r.items[0].cb();
+    await rtick();
+    ok('Y3b 渲染态快速链接：无正文直接删标题、重排下方序号、链接还原',
+      calls.modals.length === before &&
+      env.files.get(daily).data === '# 1. 别的\n# 2. 其他\n' &&
+      env.getText() === '| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n',
+      { daily: env.files.get(daily).data, text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // Y4 渲染态外部链接：url-menu 挂万链，弹窗显示地址，确定后还原文字
+  {
+    const text = '看 [百度](https://baidu.com/a) 这里\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const span = renderedTarget();
+    const before = calls.modals.length;
+    const r1 = fireRendered(plugin, 'url-menu', ['https://baidu.com/a'], span);
+    ok('Y4a 渲染态停在外链上右键：出现「万链 → 取消链接」',
+      r1.submenus['selection-link'] && r1.submenus['selection-link'].title === '万链' &&
+      r1.items.length === 1 && r1.items[0].title === '取消链接',
+      r1.items.map((x) => x.title));
+    await r1.items[0].cb();
+    const m1 = calls.modals[calls.modals.length - 1];
+    const t1 = m1 ? m1.contentEl.textContent : '';
+    ok('Y4b 外链确认框提示地址会丢失并显示链接地址',
+      calls.modals.length === before + 1 && t1.includes('外部链接地址会丢失') && t1.includes('https://baidu.com/a'), t1);
+    modalButtons(m1)[0].fire('click');
+    await rtick();
+    ok('Y4c 点取消：外链保持原样', env.getText() === text, env.getText());
+
+    const r2 = fireRendered(plugin, 'url-menu', ['https://baidu.com/a'], span);
+    await r2.items[0].cb();
+    modalButtons(calls.modals[calls.modals.length - 1])[1].fire('click');
+    await rtick();
+    ok('Y4d 点确定：外链还原为原始文字', env.getText() === '看 百度 这里\n', env.getText());
+  }
+
+  // Y5 编辑器来源（source === 'editor'）与正文外区域（属性/侧边栏）不重复挂载
+  {
+    const text = '看 [[缺失笔记]] 这里\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const span = renderedTarget();
+    const rEditor = fireRendered(plugin, 'link-menu',
+      ['缺失笔记', env.app.workspace.getActiveFile().path, null, 'editor'], span);
+    ok('Y5a source=editor 时 link-menu 不插手（交给 editor-menu）', rEditor.items.length === 0, rEditor.items.map((x) => x.title));
+
+    const outside = doc.createElement('span');
+    doc.body.appendChild(outside);
+    const rOutside = fireRendered(plugin, 'link-menu',
+      ['缺失笔记', env.app.workspace.getActiveFile().path, null, 'preview'], outside);
+    ok('Y5b 右键目标不在正文区域（属性 / 侧边栏）：不挂万链', rOutside.items.length === 0, rOutside.items.map((x) => x.title));
+  }
+
+  // Y6 纯函数：findLinkInContent / replaceLinkInContent
+  ok('Y6a findLinkInContent 按内链文本 / 外链网址定位（含表格转义竖线）',
+    (() => {
+      const src = 'a [[A# 1. 标题\\|显示]] b\n[x](https://b.c/d)\n';
+      const l1 = T.findLinkInContent(src, 'A# 1. 标题');
+      const l2 = T.findLinkInContent(src, 'https://b.c/d');
+      const l3 = T.findLinkInContent(src, '不存在');
+      return !!l1 && l1.line === 0 && l1.hit.kind === 'wiki' && l1.hit.anchor === ' 1. 标题' &&
+        !!l2 && l2.line === 1 && l2.hit.kind === 'external' && l2.hit.url === 'https://b.c/d' &&
+        l3 === null;
+    })());
+  ok('Y6b replaceLinkInContent 按行列切片只替换命中片段',
+    T.replaceLinkInContent('a [[X]] b\n第二行 [[Y]]\n', 1, 4, 9, 'Y2') === 'a [[X]] b\n第二行 Y2\n');
+
+  // Y7 渲染态菜单里「万链」分区的排序位置：紧跟「复制链接」之后，不再掉到菜单最底部
+  {
+    const text = '看 [[缺失笔记]] 这里\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const A3E = ['title', 'quick', 'canvas', 'image', 'open', 'link', 'selection', 'clipboard',
+      'action-primary', 'action', 'info', 'info.copy', 'view', 'system', '', 'danger'];
+    const mkMenu = (sections) => ({
+      items: [], submenus: {}, sections,
+      addItem(cb) { const it = makeMenuItemStub(); cb(it); this.items.push(it); return it; },
+      setSectionSubmenu(sec, cfg) { this.submenus[sec] = cfg; return this; },
+    });
+    const fireWith = (evName, args, target, menu) => {
+      plugin._lastContextMenu = { ev: { target }, t: Date.now() };
+      (calls.events[evName] || []).forEach((h) => h(menu, ...args));
+      return menu;
+    };
+    const span = renderedTarget();
+
+    const m1 = fireWith('link-menu', ['缺失笔记', env.app.workspace.getActiveFile().path, null, 'preview'], span, mkMenu(A3E.slice()));
+    ok('Y7a 渲染态内链菜单：selection-link 被插到 link（复制链接）之后',
+      m1.sections.indexOf('selection-link') === m1.sections.indexOf('link') + 1 &&
+      m1.sections[m1.sections.length - 1] === 'danger' &&
+      m1.items.length === 1 && m1.items[0].section === 'selection-link' &&
+      m1.submenus['selection-link'] && m1.submenus['selection-link'].title === '万链',
+      m1.sections);
+
+    const editorSections = ['title', 'correction', 'spellcheck', 'open', 'link', 'selection-link', 'selection', 'danger'];
+    const m2 = fireWith('link-menu', ['缺失笔记', env.app.workspace.getActiveFile().path, null, 'preview'], span, mkMenu(editorSections.slice()));
+    ok('Y7b 分区已存在时不重复插入、顺序不变',
+      m2.sections.length === editorSections.length &&
+      m2.sections.indexOf('selection-link') === editorSections.indexOf('selection-link'),
+      m2.sections);
+
+    const m3 = fireWith('url-menu', ['https://baidu.com/a'], span, mkMenu(['title', 'open', 'action', 'info', 'view', '', 'danger']));
+    ok('Y7c 渲染态外链菜单（无 link 分区）：selection-link 插到 info（复制 URL）之后',
+      m3.sections.indexOf('selection-link') === m3.sections.indexOf('info') + 1 && m3.items.length === 1,
+      m3.sections);
+
+    const m4 = fireWith('url-menu', ['https://baidu.com/a'], span, mkMenu(['title', 'open', 'danger']));
+    ok('Y7d 既无 link 也无 info 时退到 open 之后',
+      m4.sections.indexOf('selection-link') === m4.sections.indexOf('open') + 1, m4.sections);
+
+    const m5 = fireWith('url-menu', ['https://baidu.com/a'], span, mkMenu([]));
+    ok('Y7e 菜单没有声明任何分区时放到最前，不会抛错',
+      m5.sections[0] === 'selection-link', m5.sections);
+  }
+
+  // Y8 渲染态同名链接出现多次：按点中元素的前后文字定位到实际那一处
+  {
+    const text = '第一句讲甲：[[缺失笔记]] 结尾甲\n第二句讲乙：[[缺失笔记]] 结尾乙\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const wrap = renderedWrap();
+    const p = doc.createElement('p');
+    const a = doc.createElement('a');
+    a.className = 'internal-link';
+    a.setAttribute('data-href', '缺失笔记');
+    a.textContent = '缺失笔记';
+    p.appendChild(doc.createTextNode('第二句讲乙：'));
+    p.appendChild(a);
+    p.appendChild(doc.createTextNode(' 结尾乙'));
+    wrap.appendChild(p);
+    const before = calls.modals.length;
+    const r = fireRendered(plugin, 'link-menu', ['缺失笔记', env.app.workspace.getActiveFile().path, null, 'preview'], a);
+    ok('Y8a 同名链接：仍出现万链 → 取消链接',
+      r.submenus['selection-link'] && r.submenus['selection-link'].title === '万链' &&
+      r.items.length === 1 && r.items[0].title === '取消链接',
+      r.items.map((x) => x.title));
+    await r.items[0].cb();
+    ok('Y8b 只还原点中的第二处，第一处保持原样、不弹窗',
+      env.getText() === '第一句讲甲：[[缺失笔记]] 结尾甲\n第二句讲乙：缺失笔记 结尾乙\n' &&
+      calls.modals.length === before,
+      { text: env.getText(), modals: calls.modals.length - before });
+    ok('Y8c 纯函数：findLinkInContent 按上下文选中第二处 / 只给 index 也选中第二处 / 都没给取第一处',
+      (() => {
+        const c1 = T.findLinkInContent(text, '缺失笔记', { before: '第二句讲乙：', after: ' 结尾乙' });
+        const c2 = T.findLinkInContent(text, '缺失笔记', { index: 1 });
+        const c3 = T.findLinkInContent(text, '缺失笔记', {});
+        const c4 = T.findLinkInContent(text, '缺失笔记', { before: '第一句讲甲：', after: ' 结尾甲' });
+        return !!c1 && c1.line === 1 && !!c2 && c2.line === 1 && !!c3 && c3.line === 0 &&
+          !!c4 && c4.line === 0;
+      })());
+  }
+
+  // Y9 渲染态外部链接同名出现多次：同样按上下文定位
+  {
+    const text = '甲处 [链接](https://x.y/z) 尾甲\n乙处 [链接](https://x.y/z) 尾乙\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const wrap = renderedWrap();
+    const p = doc.createElement('p');
+    const a = doc.createElement('a');
+    a.className = 'external-link';
+    a.setAttribute('href', 'https://x.y/z');
+    a.textContent = '链接';
+    p.appendChild(doc.createTextNode('乙处 '));
+    p.appendChild(a);
+    p.appendChild(doc.createTextNode(' 尾乙'));
+    wrap.appendChild(p);
+    const before = calls.modals.length;
+    const r = fireRendered(plugin, 'url-menu', ['https://x.y/z'], a);
+    await r.items[0].cb();
+    const modal = calls.modals[calls.modals.length - 1];
+    ok('Y9a 同名外链：确认框照常显示地址',
+      calls.modals.length === before + 1 && modal && modal.contentEl.textContent.includes('https://x.y/z'),
+      modal ? modal.contentEl.textContent : '');
+    modalButtons(modal)[1].fire('click');
+    await rtick();
+    ok('Y9b 点确定：只还原点中的第二处外链',
+      env.getText() === '甲处 [链接](https://x.y/z) 尾甲\n乙处 链接 尾乙\n', env.getText());
+  }
+
+  // Y10 渲染态快速链接且表格就在这篇日记本身：删标题后再还原链接，位置不能算错
+  {
+    const cur = 'Journal/2026/202612/202612.md';
+    const text = '# 1. 别的\n# 2. Paper2D和Spine对比\n# 3. 其他\n\n| | 三 |\n| --- | --- |\n| - [[202612# 2. Paper2D和Spine对比\\|Paper2D和Spine对比]] | |\n';
+    const { env, plugin } = await mkRenderedEnv(text);
+    const wrap = renderedWrap();
+    const tbl = buildTable([['28', '', '', '- 项', '', '', '', '']], { header: ['', '一', '二', '三', '四', '五', '六', '日'] });
+    wrap.appendChild(tbl);
+    plugin.enhance(tbl);
+    const td = tbl.querySelectorAll('tbody td')[3];
+    const span = doc.createElement('span');
+    td.appendChild(span);
+    const before = calls.modals.length;
+    const r = fireRendered(plugin, 'link-menu',
+      ['202612# 2. Paper2D和Spine对比', cur, null, 'preview'], span);
+    await r.items[0].cb();
+    await rtick();
+    ok('Y10 渲染态同一篇日记内快速链接（无正文）：删标题、重排序号、还原链接一次到位',
+      calls.modals.length === before &&
+      env.getText() === '# 1. 别的\n# 2. 其他\n\n| | 三 |\n| --- | --- |\n| - Paper2D和Spine对比 | |\n' &&
+      env.files.has(cur),
+      { text: env.getText(), modals: calls.modals.length - before });
+  }
+
+  // Z1 pop-out 窗口：额外 document 也挂右键捕获（否则弹窗里右键链接没有万链）
+  {
+    const extraDoc = {
+      body: doc.createElement('div'),
+      addEventListener() {},
+      removeEventListener() {},
+      querySelectorAll: () => [],
+    };
+    const env = makeApp('看 [[缺失笔记]] 这里\n', { leaves: [{ view: { containerEl: { ownerDocument: extraDoc } } }] });
+    calls.events['editor-menu'] = [];
+    calls.events['link-menu'] = [];
+    calls.events['url-menu'] = [];
+    calls.domEvents.length = 0;
+    const plug = new Ptm(env.app, { id: 'penge-table-minus', version: '0.0.1', dir: '.obsidian/plugins/penge-table-minus' });
+    await plug.onload();
+    const ctxEvs = () => calls.domEvents.filter((e) => e.type === 'contextmenu');
+    ok('Z1a 主窗口与 pop-out 文档都注册了 contextmenu 捕获（capture=true）',
+      ctxEvs().some((e) => e.el === doc && e.opts === true) &&
+      ctxEvs().some((e) => e.el === extraDoc && e.opts === true),
+      ctxEvs().map((e) => [e.el === doc ? 'main' : (e.el === extraDoc ? 'extra' : '?'), e.type, e.opts]));
+    const hitEv = ctxEvs().find((e) => e.el === extraDoc);
+    if (hitEv) hitEv.fn({ target: extraDoc.body, clientX: 5, clientY: 5 });
+    ok('Z1b pop-out 里右键后，freshContextEvent 能拿到这次事件',
+      !!plug.freshContextEvent() && plug.freshContextEvent().ev.target === extraDoc.body);
+    plug.bindExtraDocs();
+    plug.bindExtraDocs();
+    ok('Z1c 重复调用 bindExtraDocs 不会重复挂同一个文档',
+      ctxEvs().filter((e) => e.el === extraDoc).length === 1,
+      ctxEvs().length);
+  }
 
   /* ---- 静态约束 ---- */
   const fs = require('node:fs');
