@@ -299,6 +299,30 @@
   cursor: var(--cursor-link, pointer);
 }
 
+/* 按住 Ctrl / Cmd 悬停可跳转的日期格时，跟着光标显示具体日期（如 2026/12/28）。
+   fixed 定位、pointer-events: none，不参与排版也不挡点击；显示与否看 data-on 属性。 */
+.ptm-date-tip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: var(--layer-tooltip, 9999);
+  display: none;
+  padding: 2px 7px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s, 4px);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  box-shadow: var(--shadow-s);
+  font-size: var(--font-ui-smaller, 12px);
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+
+.ptm-date-tip[data-on] {
+  display: block;
+}
+
 /* 设置页里日期锚点 / 星期表头两组的折叠容器：默认收起，点标题展开 */
 .ptm-fmt-group {
   border-top: 1px solid var(--background-modifier-border);

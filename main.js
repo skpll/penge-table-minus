@@ -65,6 +65,10 @@ const QUICK_LINK_ITEM = '新增快速链接';
 const LINK_CANCEL_ITEM = '取消链接';
 /** 按住 Ctrl / Cmd 时挂在 body 上的类：配合 CSS 把可跳转格子的光标换成链接光标。 */
 const MOD_CLASS = 'ptm-mod';
+/** Ctrl 悬停日期格时跟着光标显示具体日期的提示气泡。 */
+const TIP_CLASS = 'ptm-date-tip';
+/** 提示气泡显示状态标记（有该属性即显示，样式里用属性选择器控制）。 */
+const TIP_ON_ATTR = 'data-on';
 
 /**
  * 设置页：三个开关 + 两组逐行编辑的格式（日期锚点格式、星期表头格式）。
@@ -709,6 +713,15 @@ function dateStamp(d) {
   const dt = new Date(t);
   if (dt.getUTCFullYear() !== d.y || dt.getUTCMonth() !== d.m - 1 || dt.getUTCDate() !== d.d) return NaN;
   return t;
+}
+
+/**
+ * 日期提示文案：iso（YYYY-MM-DD）→ 2026/12/28；认不出（空 / 格式不对）返回 ''。
+ * 只做纯字符串转换，zone / 本地时区不参与。
+ */
+function dateTipLabel(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso == null ? '' : iso).trim());
+  return m ? m[1] + '/' + m[2] + '/' + m[3] : '';
 }
 
 function isoOfStamp(t) {
@@ -2234,14 +2247,43 @@ class PengeTableMinus extends Plugin {
       if (!this._modWins) this._modWins = new Set();
       if (this._modWins.has(win)) return;
       this._modWins.add(win);
-      const onKey = (ev) => {
-        try { this.updateModifierClass(win, !!(ev && (ev.ctrlKey || ev.metaKey))); } catch (e) { /* 忽略 */ }
-      };
       const off = () => {
         try { this.updateModifierClass(win, false); } catch (e) { /* 忽略 */ }
       };
+      const showForLast = () => {
+        // 先按 Ctrl 再移动 / 不移动：用最近一次鼠标位置把提示补出来
+        const m = win && win.__ptmLastMouse;
+        if (!m || !m.target) return;
+        try {
+          this.updateDateTip(win, { target: m.target, clientX: m.clientX, clientY: m.clientY, ctrlKey: true });
+        } catch (e) { /* 忽略 */ }
+      };
+      const onKey = (ev) => {
+        const down = !!(ev && (ev.ctrlKey || ev.metaKey));
+        try { this.updateModifierClass(win, down); } catch (e) { /* 忽略 */ }
+        if (down) showForLast();
+        else {
+          try { this.hideDateTip(win); } catch (e) { /* 忽略 */ }
+        }
+      };
+      const onMove = (ev) => {
+        try {
+          if (ev && ev.target) {
+            win.__ptmLastMouse = { target: ev.target, clientX: ev.clientX || 0, clientY: ev.clientY || 0 };
+          }
+        } catch (e) { /* 忽略 */ }
+        // 没按修饰键、且当前也没显示气泡 → 直接跳过，别每次移动都查 DOM
+        const down = !!(ev && (ev.ctrlKey || ev.metaKey));
+        if (!down && !win.__ptmTipOn) return;
+        try { this.updateDateTip(win, ev); } catch (e) { /* 忽略 */ }
+      };
+      const onScroll = () => {
+        try { this.hideDateTip(win); } catch (e) { /* 忽略 */ }
+      };
       this.registerDomEvent(win.document, 'keydown', onKey, true);
       this.registerDomEvent(win.document, 'keyup', onKey, true);
+      this.registerDomEvent(win.document, 'mousemove', onMove, true);
+      this.registerDomEvent(win.document, 'scroll', onScroll, true);
       this.registerDomEvent(win, 'blur', off);
       this.registerDomEvent(win.document, 'visibilitychange', () => {
         try { if (win.document.hidden) off(); } catch (e) { /* 忽略 */ }
@@ -2257,13 +2299,98 @@ class PengeTableMinus extends Plugin {
     } catch (e) { /* 忽略 */ }
   }
 
-  /** 按修饰键状态给该窗口 body 挂 / 摘 ptm-mod（日期跳转关闭时不挂）。 */
+  /** 按修饰键状态给该窗口 body 挂 / 摘 ptm-mod（日期跳转关闭时不挂）；摘掉时顺手收起日期提示。 */
   updateModifierClass(win, on) {
     try {
       const body = win && win.document && win.document.body;
       if (!body || !body.classList) return;
-      if (on && this.settings && this.settings.dateJump) body.classList.add(MOD_CLASS);
-      else body.classList.remove(MOD_CLASS);
+      const want = !!(on && this.settings && this.settings.dateJump);
+      if (want) body.classList.add(MOD_CLASS);
+      else {
+        body.classList.remove(MOD_CLASS);
+        this.hideDateTip(win);
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /**
+   * 按住 Ctrl / Cmd 悬停在可跳转的日期格上时，返回提示文案（2026/12/28）；其余情况返回 ''。
+   * 判定条件与 handleDateClick 保持一致：格子带日期标记、不是第一列、不是拖拽手柄、
+   * 不在链接 / 标签 / URL 上；开关关掉、没按修饰键、同时按 Shift / Alt 都不显示。
+   */
+  dateTipText(ev) {
+    if (!ev || !this.settings || !this.settings.dateJump) return '';
+    if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey) return '';
+    const t = ev.target;
+    if (!t || !t.closest) return '';
+    if (t.closest('.' + COL_RZ + ', .' + ROW_RZ)) return '';
+    const td = t.closest('td');
+    if (!td || !td.classList || !td.classList.contains(DATE_CLASS)) return '';
+    const table = td.closest('table');
+    if (!table || !table.classList || !table.classList.contains(TABLE_CLASS)) return '';
+    const tr = td.parentElement;
+    if (tr && tr.children && tr.children[0] === td) return '';
+    if (t.closest('a, .cm-link, .cm-url, .cm-underline, .cm-hashtag')) return '';
+    return dateTipLabel(td.getAttribute ? td.getAttribute(DATE_ATTR) : '');
+  }
+
+  /** 取该窗口里的日期提示气泡；create 为真时没有就建一个挂在 body 末尾。 */
+  dateTipOf(win, create) {
+    try {
+      const doc = win && win.document;
+      if (!doc || !doc.body || !doc.body.querySelector) return null;
+      let el = doc.body.querySelector('.' + TIP_CLASS);
+      if (!el && create) {
+        el = doc.createElement('div');
+        el.className = TIP_CLASS;
+        if (el.setAttribute) el.setAttribute('aria-hidden', 'true');
+        doc.body.appendChild(el);
+      }
+      return el || null;
+    } catch (e) { return null; }
+  }
+
+  /** 把提示气泡钉在光标右下方（贴边时翻到另一侧），fixed 定位不参与排版。 */
+  placeDateTip(win, el, ev) {
+    try {
+      const pad = 8;
+      const cx = Number(ev && ev.clientX) || 0;
+      const cy = Number(ev && ev.clientY) || 0;
+      let x = cx + 16;
+      let y = cy + 18;
+      const rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const vw = Number(win && win.innerWidth) || 0;
+      const vh = Number(win && win.innerHeight) || 0;
+      if (rect) {
+        if (vw && x + rect.width + pad > vw) x = Math.max(pad, cx - rect.width - 12);
+        if (vh && y + rect.height + pad > vh) y = Math.max(pad, cy - rect.height - 12);
+      }
+      if (el && el.style) {
+        el.style.left = Math.round(x) + 'px';
+        el.style.top = Math.round(y) + 'px';
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /** 鼠标移动 / 按下修饰键时刷新日期提示；不满足条件就收起。 */
+  updateDateTip(win, ev) {
+    const text = this.dateTipText(ev);
+    if (!text) { this.hideDateTip(win); return false; }
+    const el = this.dateTipOf(win, true);
+    if (!el) return false;
+    el.textContent = text;
+    if (el.setAttribute) el.setAttribute(TIP_ON_ATTR, '1');
+    this.placeDateTip(win, el, ev);
+    try { if (win) win.__ptmTipOn = true; } catch (e) { /* 忽略 */ }
+    return true;
+  }
+
+  /** 收起日期提示（元素留着复用，只摘显示标记）。 */
+  hideDateTip(win) {
+    try {
+      if (win) win.__ptmTipOn = false;
+      const el = this.dateTipOf(win, false);
+      if (el && el.removeAttribute) el.removeAttribute(TIP_ON_ATTR);
     } catch (e) { /* 忽略 */ }
   }
 
@@ -2304,6 +2431,12 @@ class PengeTableMinus extends Plugin {
     if (ev.preventDefault) ev.preventDefault();
     if (ev.stopPropagation) ev.stopPropagation();
     if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    // 点下去就收起日期提示，别跟着跳转后的页面残留
+    try {
+      const doc = td.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+      this.hideDateTip(win || (doc ? { document: doc } : null));
+    } catch (e) { /* 忽略 */ }
     this.openDaily(iso);
     return true;
   }
@@ -3585,7 +3718,7 @@ class LinkConfirmModal extends Modal {
 
 /** 纯函数导出，供测试直接校验日期解析 / 路径格式化。 */
 PengeTableMinus.__test = {
-  weekdayOfHeader, parseDateAnchor, dateStamp, isoOfStamp, weekdayOfStamp,
+  weekdayOfHeader, parseDateAnchor, dateStamp, isoOfStamp, weekdayOfStamp, dateTipLabel,
   formatDailyDate, compileAnchorFormat, previewAnchorFormat, DEFAULT_ANCHOR_FORMATS,
   compileWeekdayFormat, previewWeekdayFormat, DEFAULT_WEEKDAY_FORMATS,
   noteHeadings, nextHeadingNumber, validQuickLinkText, quickLinkText, nativeLinkKind,

@@ -1220,6 +1220,89 @@ async function run() {
   ok('D28 样式里有 Ctrl 悬停光标规则（编辑态同样生效）',
     /\.ptm-mod \.ptm-table td\.ptm-datejump\s*\{[^}]*cursor:\s*var\(--cursor-link, pointer\)/.test(cssText));
 
+  // 按住 Ctrl 悬停日期格时，光标旁边跟一个具体日期（2026/12/28）
+  const tipWin = { document: doc, innerWidth: 1000, innerHeight: 800 };
+  ok('D28b 日期提示文案把 ISO 转成 2026/12/28，异常输入返回空',
+    T.dateTipLabel('2026-12-28') === '2026/12/28' &&
+    T.dateTipLabel(' 2027-01-05 ') === '2027/01/05' &&
+    T.dateTipLabel('') === '' && T.dateTipLabel(null) === '' && T.dateTipLabel('2026-1-5') === '' &&
+    T.dateTipLabel('2026-12-28T00:00') === '',
+    [T.dateTipLabel('2026-12-28'), T.dateTipLabel('2026-1-5'), T.dateTipLabel('2026-12-28T00:00')]);
+  ok('D28c 按 Ctrl / Cmd 悬停日期格命中提示文案',
+    monthPlugin.dateTipText({ target: mtds[1], ctrlKey: true }) === '2026/12/28' &&
+    monthPlugin.dateTipText({ target: mtds[3], metaKey: true }) === '2026/12/30',
+    [monthPlugin.dateTipText({ target: mtds[1], ctrlKey: true }), monthPlugin.dateTipText({ target: mtds[3], metaKey: true })]);
+  // 格子里是链接 / 标签时让给 Obsidian（与点击判定一致）
+  const tipLink = doc.createElement('a');
+  mtds[1].appendChild(tipLink);
+  const tipLinkText = monthPlugin.dateTipText({ target: tipLink, ctrlKey: true });
+  tipLink.remove();
+  ok('D28d 没按 Ctrl / 第一列 / 非本月格 / 带 Shift / 链接上 都不显示提示',
+    monthPlugin.dateTipText({ target: mtds[1] }) === '' &&
+    monthPlugin.dateTipText({ target: mtds[1], ctrlKey: true, shiftKey: true }) === '' &&
+    monthPlugin.dateTipText({ target: mtds[1], ctrlKey: true, altKey: true }) === '' &&
+    monthPlugin.dateTipText({ target: mtds[0], ctrlKey: true }) === '' &&
+    monthPlugin.dateTipText({ target: mtds[5], ctrlKey: true }) === '' &&
+    tipLinkText === '',
+    { noMod: monthPlugin.dateTipText({ target: mtds[1] }), col0: monthPlugin.dateTipText({ target: mtds[0], ctrlKey: true }), out: monthPlugin.dateTipText({ target: mtds[5], ctrlKey: true }), link: tipLinkText });
+  monthPlugin.settings.dateJump = false;
+  const tipOff = monthPlugin.dateTipText({ target: mtds[1], ctrlKey: true });
+  monthPlugin.settings.dateJump = true;
+  ok('D28e 关闭日期跳转时不显示日期提示', tipOff === '', tipOff);
+  ok('D28f 悬停时创建气泡、显示文案并钉在光标旁（右下方 +16/+18）',
+    monthPlugin.updateDateTip(tipWin, { target: mtds[1], ctrlKey: true, clientX: 100, clientY: 200 }) === true &&
+    (() => {
+      const el = doc.body.querySelector('.ptm-date-tip');
+      return !!el && el.textContent === '2026/12/28' && el.getAttribute('data-on') === '1' &&
+        el.style.left === '116px' && el.style.top === '218px';
+    })(),
+    (() => { const el = doc.body.querySelector('.ptm-date-tip'); return el && { t: el.textContent, on: el.getAttribute('data-on'), l: el.style.left, top: el.style.top }; })());
+  ok('D28g 移到非日期格 / 松开修饰键就收起气泡',
+    monthPlugin.updateDateTip(tipWin, { target: mtds[5], ctrlKey: true, clientX: 100, clientY: 200 }) === false &&
+    doc.body.querySelector('.ptm-date-tip').getAttribute('data-on') === null &&
+    (() => {
+      // 重新显示后，摘掉修饰键类也要收起
+      monthPlugin.updateDateTip(tipWin, { target: mtds[1], ctrlKey: true, clientX: 100, clientY: 200 });
+      const shown = doc.body.querySelector('.ptm-date-tip').getAttribute('data-on') === '1';
+      monthPlugin.updateModifierClass(tipWin, false);
+      return shown && doc.body.querySelector('.ptm-date-tip').getAttribute('data-on') === null;
+    })());
+  ok('D28h 贴右边 / 下边时气泡翻到光标另一侧不发超出窗口',
+    (() => {
+      const narrow = { document: doc, innerWidth: 300, innerHeight: 200 };
+      monthPlugin.updateDateTip(narrow, { target: mtds[3], ctrlKey: true, clientX: 290, clientY: 190 });
+      const el = doc.body.querySelector('.ptm-date-tip');
+      return el.textContent === '2026/12/30' && el.style.left === '278px' && el.style.top === '178px';
+    })(),
+    (() => { const el = doc.body.querySelector('.ptm-date-tip'); return { l: el.style.left, top: el.style.top }; })());
+  ok('D28i 气泡元素复用不重复创建，且不参与跳转点击判定',
+    (() => {
+      monthPlugin.updateDateTip(tipWin, { target: mtds[1], ctrlKey: true, clientX: 50, clientY: 60 });
+      const before = doc.body.querySelectorAll('.ptm-date-tip').length;
+      monthPlugin.updateDateTip(tipWin, { target: mtds[3], ctrlKey: true, clientX: 70, clientY: 80 });
+      return before === 1 && doc.body.querySelectorAll('.ptm-date-tip').length === 1 &&
+        doc.body.querySelector('.ptm-date-tip').textContent === '2026/12/30';
+    })());
+  // Ctrl+点击跳转时顺手收起气泡
+  const tipBefore = doc.body.querySelector('.ptm-date-tip').getAttribute('data-on');
+  monthTable.fire('pointerdown', { target: mtds[3], ctrlKey: true, button: 0, isPrimary: true });
+  await new Promise((r) => setTimeout(r, 20));
+  ok('D28j Ctrl+点击跳转时收起日期气泡',
+    tipBefore === '1' && doc.body.querySelector('.ptm-date-tip').getAttribute('data-on') === null,
+    tipBefore);
+  ok('D28k 日期气泡样式：fixed 定位、默认隐藏、data-on 时显示、不挡点击',
+    /\.ptm-date-tip\s*\{[^}]*position:\s*fixed[^}]*pointer-events:\s*none/.test(cssText) &&
+    /\.ptm-date-tip\s*\{[^}]*display:\s*none/.test(cssText) &&
+    /\.ptm-date-tip\[data-on\]\s*\{[^}]*display:\s*block/.test(cssText));
+  ok('D28l 修饰键监听补上 mousemove / scroll，源码里按 Ctrl 补显日期提示',
+    (() => {
+      const s = require('node:fs').readFileSync(path.resolve(__dirname, '..', 'main.js'), 'utf8');
+      return /registerDomEvent\(win\.document, 'mousemove', onMove, true\)/.test(s) &&
+        /registerDomEvent\(win\.document, 'scroll', onScroll, true\)/.test(s) &&
+        /__ptmLastMouse/.test(s) &&
+        /const down = !!\(ev && \(ev\.ctrlKey \|\| ev\.metaKey\)\);[\s\S]{0,80}this\.updateModifierClass\(win, down\)/.test(s);
+    })());
+
   // 逐行编辑：改格式、删除、添加、自定义生效、恢复默认
   const refreshRows = (group) => {
     calls.settings = [];

@@ -221,5 +221,26 @@ ok('R48 取消链接健壮性：带锚点笔记链接认对笔记、当前笔记
   /const loc = findLinkInContent\(content, linktext, hint\)/.test(src) &&
   /startLine: hit\.line, endLine/.test(src));
 
+ok('R49 Ctrl 悬停日期格时跟进光标显示具体日期（2026/12/28）：纯函数转换 + 按点击判定一致的条件 + 事件接线 + 样式',
+  /const TIP_CLASS = 'ptm-date-tip'/.test(src) &&
+  /const TIP_ON_ATTR = 'data-on'/.test(src) &&
+  /function dateTipLabel\(iso\)/.test(src) &&
+  /this\.dateTipText\(ev\)/.test(src) &&
+  /this\.dateTipOf\(win, true\)/.test(src) &&
+  /this\.placeDateTip\(win, el, ev\)/.test(src) &&
+  /this\.hideDateTip\(win\)/.test(src) &&
+  /registerDomEvent\(win\.document, 'mousemove', onMove, true\)/.test(src) &&
+  /registerDomEvent\(win\.document, 'scroll', onScroll, true\)/.test(src) &&
+  /__ptmLastMouse/.test(src) &&
+  /const showForLast = \(\) =>/.test(src) &&
+  /const onKey = \(ev\) =>/.test(src) &&
+  /if \(down\) showForLast\(\);/.test(src) &&
+  /dateTipLabel\(td\.getAttribute \? td\.getAttribute\(DATE_ATTR\) : ''\)/.test(src) &&
+  /this\.hideDateTip\(win \|\| \(doc \? \{ document: doc \} : null\)\)/.test(src) &&
+  /dateTipLabel,/.test(src) &&
+  /\.ptm-date-tip\s*\{[^}]*position:\s*fixed/.test(css) &&
+  /\.ptm-date-tip\s*\{[^}]*pointer-events:\s*none/.test(css) &&
+  /\.ptm-date-tip\[data-on\]\s*\{[^}]*display:\s*block/.test(css));
+
 console.log(`--- 复核: ${passed} passed / ${failed} failed ---`);
 if (failed) process.exit(1);
